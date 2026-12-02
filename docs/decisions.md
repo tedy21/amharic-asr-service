@@ -2,6 +2,30 @@
 
 One entry per design choice: what we chose, what we rejected, and why. Newest first.
 
+## 2026-12-02 · MMS int8: 3.3x faster, same accuracy
+
+`mms-int8` (torch dynamic quantization of Linear layers): WER 23.0% / CER 6.8% normalized
+vs 23.7% / 6.6% for fp32, a difference well inside the noise of 20 clips. RTF 0.46 vs
+1.51, so it now meets the RTF ≤ 1.0 target with room to spare.
+
+Memory needed care to read. `ru_maxrss` showed 8.3 GB peak, but most of that is the
+3.8 GB fp32 safetensors file, memory-mapped and kept mapped by transformers. Those pages
+are clean and file-backed: the kernel drops them under pressure. Real memory (RssAnon)
+is about 1.4 GB. The evaluator now reports both "Peak MB" and "Anon MB".
+Quantizing with `inplace=True` avoids an extra full model copy during load.
+
+Open items: `torch.ao.quantization` is deprecated (successor: `torchao`); and a saved
+pre-quantized checkpoint would remove the fp32 file and the 40 s quantize step at startup.
+Do this when packaging the worker (Phase 5), not now.
+
+## 2026-12-02 · MMS baseline: accurate, too slow and too big as-is
+
+Same 20 clips: WER 38.7% raw / 23.7% normalized, CER 10.4% raw / 6.6% normalized,
+RTF 1.51, peak 3.6 GB RAM (fp32 on CPU). Normalization helps a lot here: MMS often writes
+ሕ where the reference has ህ (same sound), and splits or joins attached words (ለውትድር ናም).
+The 259 s load time includes the first-time 3.9 GB download. MMS is the accuracy leader
+but misses RTF ≤ 1.0; next try int8 quantization before ruling it in or out.
+
 ## 2026-12-02 · Whisper small baseline: not usable as-is
 
 20 FLEURS dev clips: WER 116.7% raw, CER 122.7%, RTF 1.56 on CPU (int8). The output is

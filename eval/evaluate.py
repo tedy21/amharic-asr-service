@@ -45,6 +45,7 @@ class ModelRun:
     transcribe_seconds: float
     load_seconds: float
     peak_mb: float
+    anon_mb: float  # memory the process really owns (excludes mapped model files)
 
 
 def read_manifest(path: Path) -> list[Clip]:
@@ -80,8 +81,18 @@ def run_model(spec: str, wavs: list[str], durations: list[float]) -> ModelRun:
         print(f"  [{spec}] {i}/{len(wavs)}", file=sys.stderr, flush=True)
     run_s = time.perf_counter() - t1
 
+    # Peak includes memory-mapped model files, which the kernel can drop under pressure.
+    # RssAnon after the run is what the worker really needs to keep resident.
     peak_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # KB on Linux
-    return ModelRun(spec, hyps, sum(durations), run_s, load_s, peak_kb / 1024)
+    return ModelRun(spec, hyps, sum(durations), run_s, load_s, peak_kb / 1024, _anon_mb())
+
+
+def _anon_mb() -> float:
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith("RssAnon:"):
+                return int(line.split()[1]) / 1024
+    return float("nan")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -125,13 +136,13 @@ def main(argv: list[str] | None = None) -> int:
 
     header = (
         f"Clips: {len(clips)} from {args.manifest} · {sum(durations):.0f} s of audio · {stamp}\n\n"
-        "| Model | WER raw | CER raw | WER norm | CER norm | RTF | Load s | Peak MB |\n"
-        "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        "| Model | WER raw | CER raw | WER norm | CER norm | RTF | Load s | Peak MB | Anon MB |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
     )
     lines = [
         f"| {r.model} | {s['wer_raw']:.1%} | {s['cer_raw']:.1%} | {s['wer_norm']:.1%} "
         f"| {s['cer_norm']:.1%} | {r.transcribe_seconds / r.audio_seconds:.2f} "
-        f"| {r.load_seconds:.0f} | {r.peak_mb:.0f} |"
+        f"| {r.load_seconds:.0f} | {r.peak_mb:.0f} | {r.anon_mb:.0f} |"
         for r, s in rows
     ]
     table = header + "\n".join(lines) + "\n"

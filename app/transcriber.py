@@ -79,17 +79,33 @@ class MMSTranscriber:
 
     CHUNK_SECONDS = 30  # CTC models take the whole input at once; chunk to bound memory
 
-    def __init__(self, model_id: str = "facebook/mms-1b-all", lang: str = "amh") -> None:
+    def __init__(
+        self, model_id: str = "facebook/mms-1b-all", lang: str = "amh", int8: bool = False
+    ) -> None:
         import torch  # lazy: only installed with the "mms" extra
         from transformers import AutoProcessor, Wav2Vec2ForCTC
 
-        self.name = f"mms:{model_id.split('/')[-1]}:{lang}"
+        self.name = f"mms{'-int8' if int8 else ''}:{model_id.split('/')[-1]}:{lang}"
         self._torch = torch
         self._processor = AutoProcessor.from_pretrained(model_id, target_lang=lang)
         self._model = Wav2Vec2ForCTC.from_pretrained(
-            model_id, target_lang=lang, ignore_mismatched_sizes=True
+            model_id,
+            target_lang=lang,
+            ignore_mismatched_sizes=True,
+            low_cpu_mem_usage=True,  # load weights once instead of twice (~4 GB saved at peak)
         )
         self._model.eval()
+        if int8:
+            # Dynamic quantization: Linear-layer weights stored as 8-bit ints (4x smaller),
+            # activations quantized on the fly. Most of wav2vec2's compute is in Linear
+            # layers, so this is where the CPU speed-up comes from.
+            from torch.ao.quantization import quantize_dynamic
+
+            # inplace=True avoids a full second copy of the model while quantizing.
+            # Note: the fp32 safetensors file stays memory-mapped (~3.7 GB of RssFile).
+            # Those pages are clean and the kernel can drop them under pressure; the real
+            # cost is RssAnon (~1.4 GB). Saving a pre-quantized checkpoint removes both.
+            quantize_dynamic(self._model, {torch.nn.Linear}, dtype=torch.qint8, inplace=True)
 
     def transcribe(self, wav_path: Path) -> TranscriptResult:
         audio = load_wav(wav_path)
@@ -117,12 +133,15 @@ def get_transcriber(spec: str) -> Transcriber:
     whisper:<size|id|path>    -> that Whisper checkpoint
     mms                       -> facebook/mms-1b-all, Amharic adapter
     mms:<hf model id>         -> another MMS checkpoint
+    mms-int8[:<hf model id>]  -> MMS with int8 dynamic quantization
     """
     kind, _, arg = spec.partition(":")
     if kind == "fake":
         return FakeTranscriber()
     if kind == "whisper":
         return WhisperTranscriber(arg or "small")
-    if kind == "mms":
-        return MMSTranscriber(arg or "facebook/mms-1b-all")
-    raise ValueError(f"Unknown transcriber {spec!r}; expected fake, whisper[:model] or mms[:model]")
+    if kind in ("mms", "mms-int8"):
+        return MMSTranscriber(arg or "facebook/mms-1b-all", int8=kind == "mms-int8")
+    raise ValueError(
+        f"Unknown transcriber {spec!r}; expected fake, whisper[:model], mms[:model] or mms-int8"
+    )
