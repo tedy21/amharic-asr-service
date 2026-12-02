@@ -1,0 +1,21 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.env
+
+# Audio and datasets: check licenses before committing any of it
+data/
+*.wav
+*.ogg
+*.mp3
+*.m4a
+
+# Personal progress tracker, not part of the project
+CHECKLIST.md
+
+# Per-clip outputs contain transcripts; the summary tables are committed
+results/*.csv
