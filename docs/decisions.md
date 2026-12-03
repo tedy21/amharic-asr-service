@@ -2,6 +2,39 @@
 
 One entry per design choice: what we chose, what we rejected, and why. Newest first.
 
+## 2026-12-03 · First real voice note: works, but less accurate than FLEURS
+
+One 5.3 s phone recording (Opus .ogg, 48 kHz) through `mms-int8`:
+CER 17.8% / WER 50% normalized (22.9% / 75% raw), RTF 0.17, model load about 20 s.
+
+| Reference | MMS output |
+| --- | --- |
+| ዛሬ ይህ አደራ በእኛ እጅ ነው። ማወቅ፣ ማክበርና መጠበቅ የእኛ ድርሻ ነው። | ዛሬ ይህ አደራበኛአጅ ነው ማወቅ ማክበርና መጠበቄ ኛ ድሻ ነው |
+
+Errors: three words run together (አደራ በእኛ እጅ → አደራበኛአጅ), a wrong vowel order
+(መጠበቅ → መጠበቄ) and dropped syllables (የእኛ ድርሻ → ኛ ድሻ). CER is 2.6x the FLEURS
+figure. One clip is not a measurement, so the model choice stands, but FLEURS numbers are
+optimistic for voice notes. Phase 6's test set must include real phone notes.
+
+## 2026-12-02 · v1 model: MMS-1B int8
+
+| Model (20 FLEURS dev clips) | WER norm | CER norm | RTF | Real memory |
+| --- | --- | --- | --- | --- |
+| Whisper small | 133.0% | 122.7% | 1.56 | ~1.4 GB |
+| Whisper small fine-tuned on Common Voice (chappM v2), int8 | 58.7% | 20.3% | 0.91 | 0.6 GB |
+| MMS-1B fp32 | 23.7% | 6.6% | 1.51 | not measured separately |
+| **MMS-1B int8** | **23.0%** | **6.8%** | **0.46** | **~1.4 GB** |
+
+Chosen: MMS-1B int8. It has 3x fewer character errors than the next best and is the fastest.
+Rejected: the fine-tuned Whisper. It is lighter, but its RTF of 0.91 leaves no headroom and
+its accuracy is far behind. It stays the best Whisper-family base for Phase 6 fine-tuning.
+Skipped: daswer123/whisper-small-amharic-ct2 (no license; its own card says "very bad").
+
+Cost of this choice: about 1.4 GB per worker, so 2 workers need a 4 GB VPS at minimum.
+Caveat: FLEURS is clean read speech. Confirm on real phone voice notes before Phase 2 ends.
+CER is the main metric for Amharic: one wrong letter or space in a long word with attached
+affixes counts as a whole wrong word in WER.
+
 ## 2026-12-02 · MMS int8: 3.3x faster, same accuracy
 
 `mms-int8` (torch dynamic quantization of Linear layers): WER 23.0% / CER 6.8% normalized
