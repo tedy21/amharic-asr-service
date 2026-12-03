@@ -2,6 +2,30 @@
 
 One entry per design choice: what we chose, what we rejected, and why. Newest first.
 
+## 2026-12-03 · Phase 2 API choices
+
+- **Keys:** `amh_` + 256 random bits, stored as SHA-256 with a 12-character display prefix.
+  Rejected bcrypt/argon2: they protect guessable passwords; a random 256-bit key cannot be
+  guessed, so slow hashing would only add latency to every request.
+- **Auth before the upload:** `/v1/transcribe` reads the form itself after the key check.
+  Declaring `file: UploadFile` would make FastAPI read the whole body before dependencies
+  run, so a client with no key could still make us receive 25 MB.
+- **Upload limit while streaming:** an ASGI middleware rejects a Content-Length over the limit
+  before reading, and otherwise counts bytes as they arrive and stops at the limit, so
+  chunked uploads are capped too.
+- **Rate limit:** fixed one-minute window in Redis (`INCR` + `EXPIRE`). It can allow up to 2x
+  the limit across a window boundary; a sliding window is the upgrade if that ever matters.
+  If Redis is down it **fails open** (logs a warning, allows the request): a cache outage
+  should not take the API down, and keys are few and known.
+- **Database:** SQLAlchemy with SQLite for now; Phase 3 switches `DATABASE_URL` to PostgreSQL
+  and replaces `create_all` with Alembic.
+- **Model in the API process (temporary):** loaded once at startup, one transcription at a
+  time behind a lock. Phase 3 moves it to RQ workers.
+- **Sync limit:** audio over 30 s on `/v1/transcribe` returns 413 `file_too_large`, like the
+  25 MB and 5-minute limits.
+
+Checked end to end: curl upload of the 5.3 s voice note returned the transcript in 1.7 s.
+
 ## 2026-12-03 · First real voice note: works, but less accurate than FLEURS
 
 One 5.3 s phone recording (Opus .ogg, 48 kHz) through `mms-int8`:

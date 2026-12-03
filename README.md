@@ -1,7 +1,7 @@
 # Amharic ASR Service
 
 Amharic speech-to-text as a REST API, with a Telegram bot as its first client.
-Learning project, built in phases. **Status: Phase 1 (core function).**
+Learning project, built in phases. **Status: Phase 2 (REST API).**
 
 ## Setup
 
@@ -20,6 +20,39 @@ uv run python -m app.cli note.ogg --model whisper:small
 ```
 
 Models: `fake`, `whisper[:size|hf-id|path]`, `mms[:hf-id]`, `mms-int8[:hf-id]`.
+
+## Run the API
+
+Needs Redis for rate limits (without it, requests are allowed and a warning is logged).
+
+```bash
+docker run -d --name asr-redis -p 127.0.0.1:6379:6379 redis:7-alpine
+uv run python scripts/manage_keys.py create --name me     # prints the key once
+uv run uvicorn app.main:app                               # loads MMS int8, about 20 s
+```
+
+```bash
+curl -X POST localhost:8000/v1/transcribe -H "X-API-Key: amh_..." -F "file=@note.ogg"
+```
+
+```json
+{"text": "ዛሬ ይህ ...", "segments": [{"start": 0.0, "end": 5.28, "text": "ዛሬ ይህ ..."}],
+ "audio_seconds": 5.29, "model": "mms-int8:mms-1b-all:amh"}
+```
+
+`/v1/transcribe` takes audio of 30 s or less. Errors always have the shape
+`{"error": {"code": "...", "message": "..."}}`. Interactive docs: http://localhost:8000/docs.
+
+| Setting | Default |
+| --- | --- |
+| `TRANSCRIBER` | `mms-int8` (`fake` for development without a model) |
+| `DATABASE_URL` | `sqlite:///data/app.db` |
+| `REDIS_URL` | `redis://localhost:6379/0` |
+| `RATE_LIMIT_PER_MIN` | `60` (default for new keys) |
+| `SYNC_MAX_SECONDS` | `30` |
+| `MAX_UPLOAD_BYTES` | `26214400` (25 MB) |
+
+Manage keys with `scripts/manage_keys.py create | list | revoke <id>`.
 
 ## Evaluate models
 
