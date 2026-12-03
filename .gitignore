@@ -19,3 +19,4 @@ CHECKLIST.md
 
 # Per-clip outputs contain transcripts; the summary tables are committed
 results/*.csv
+*.pdf
