@@ -2,68 +2,108 @@
 
 uv run uvicorn app.main:app
 
-Phase 2: POST /v1/transcribe runs the model inside the API process. Phase 3 moves the
-model to a worker behind a queue and this endpoint becomes queue-and-wait.
+The API never runs the model. It validates and saves the upload, records a job in the
+database and queues it; RQ workers (worker/) do the transcription.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import shutil
-import tempfile
-import threading
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import redis
-from fastapi import Depends, FastAPI, Header, Request
+from fastapi import Depends, FastAPI, Header, Request, Response
+from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import UploadFile
+from starlette.datastructures import FormData, UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app.audio import MAX_SECONDS, to_wav_16k_mono, validate
+from app.audio import MAX_SECONDS, validate
 from app.auth import RateLimiter, find_active_key
 from app.config import Settings
-from app.errors import ApiError, error_response, install_error_handlers
-from app.models import ApiKey, make_session_factory
-from app.schemas import ErrorResponse, Health, TranscribeResponse
-from app.transcriber import Transcriber, TranscriptResult, get_transcriber
+from app.errors import ApiError, error_response, install_error_handlers, request_id
+from app.jobs import (
+    BATCH_QUEUE,
+    SYNC_QUEUE,
+    JobQueues,
+    audio_file_for,
+    delete_job,
+    get_job,
+    usage_for,
+)
+from app.models import ApiKey, Job, JobStatus, make_session_factory
+from app.schemas import (
+    ErrorResponse,
+    Health,
+    JobCreated,
+    JobOut,
+    TranscribeResponse,
+    Transcript,
+    Usage,
+)
+
+log = logging.getLogger(__name__)
 
 # Room for the multipart headers around the file, so a file of exactly the limit fits.
 MULTIPART_OVERHEAD = 64 * 1024
+POLL_INTERVAL_S = 0.25
+
+UPLOAD_BODY: dict[str, Any] = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "required": ["file"],
+                    "properties": {"file": {"type": "string", "format": "binary"}},
+                }
+            }
+        },
+    }
+}
+UPLOAD_ERRORS: dict[int | str, dict[str, Any]] = {
+    400: {"model": ErrorResponse, "description": "File cannot be decoded or is empty"},
+    413: {"model": ErrorResponse, "description": "Over 25 MB or too long"},
+    415: {"model": ErrorResponse, "description": "Format not OGG, MP3, WAV or M4A"},
+    422: {"model": ErrorResponse, "description": "Missing file field"},
+    429: {"model": ErrorResponse, "description": "Rate limit exceeded"},
+}
+NOT_FOUND: dict[int | str, dict[str, Any]] = {
+    404: {"model": ErrorResponse, "description": "Unknown job, or it belongs to another key"}
+}
 
 
 def create_app(
     settings: Settings | None = None,
     *,
-    transcriber: Transcriber | None = None,
     redis_client: redis.Redis | None = None,
+    queue_async: bool = True,
 ) -> FastAPI:
-    """Build the app. Tests pass a fake transcriber and fake Redis; production reads env vars."""
+    """Build the app. Tests pass fake Redis and queue_async=False (jobs run inline)."""
     settings = settings or Settings.from_env()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        client = redis_client or redis.Redis.from_url(settings.redis_url)
+        settings.audio_dir.mkdir(parents=True, exist_ok=True)
         app.state.settings = settings
         app.state.sessions = make_session_factory(settings.database_url)
-        app.state.limiter = RateLimiter(redis_client or redis.Redis.from_url(settings.redis_url))
-        # Load the model once at startup (about 20 s for MMS), not on the first request.
-        app.state.transcriber = transcriber or get_transcriber(settings.transcriber)
-        # One transcription at a time: the model is CPU-bound and not known to be thread-safe.
-        app.state.model_lock = threading.Lock()
+        app.state.limiter = RateLimiter(client)
+        app.state.queues = JobQueues(client, settings.job_timeout_seconds, is_async=queue_async)
         yield
 
     app = FastAPI(
         title="Amharic ASR Service",
-        version="0.2.0",
+        version="0.3.0",
         lifespan=lifespan,
-        responses={
-            401: {"model": ErrorResponse, "description": "Missing, wrong or revoked API key"},
-            429: {"model": ErrorResponse, "description": "Rate limit exceeded"},
-        },
+        responses={401: {"model": ErrorResponse, "description": "Missing, wrong or revoked key"}},
     )
     install_error_handlers(app)
     # Added last = runs first: every response, the 413 included, gets a request ID.
@@ -75,70 +115,101 @@ def create_app(
         return Health()
 
     @app.post(
+        "/v1/jobs",
+        status_code=202,
+        response_model=JobCreated,
+        tags=["jobs"],
+        summary="Queue audio of up to 5 minutes; poll GET /v1/jobs/{id} for the result",
+        openapi_extra=UPLOAD_BODY,
+        responses=UPLOAD_ERRORS,
+    )
+    async def create_job(request: Request, api_key: LimitedKey) -> JobCreated:
+        job = await _submit_upload(request, api_key, BATCH_QUEUE)
+        return JobCreated(job_id=str(job.id), status=job.status)
+
+    @app.get("/v1/jobs/{job_id}", response_model=JobOut, tags=["jobs"], responses=NOT_FOUND)
+    def read_job(job_id: str, request: Request, api_key: AuthKey) -> JobOut:
+        with request.app.state.sessions() as s:
+            job = get_job(s, job_id, api_key.id)
+        if job is None:
+            raise ApiError(404, "job_not_found", f"No job {job_id}")
+        return job_out(job)
+
+    @app.delete("/v1/jobs/{job_id}", status_code=204, tags=["jobs"], responses=NOT_FOUND)
+    def remove_job(job_id: str, request: Request, api_key: AuthKey) -> Response:
+        with request.app.state.sessions() as s:
+            job = get_job(s, job_id, api_key.id)
+            if job is None:
+                raise ApiError(404, "job_not_found", f"No job {job_id}")
+            delete_job(s, job, request.app.state.queues)
+        return Response(status_code=204)
+
+    @app.get("/v1/usage", response_model=Usage, tags=["usage"])
+    def usage(request: Request, api_key: AuthKey) -> Usage:
+        with request.app.state.sessions() as s:
+            count, seconds = usage_for(s, api_key.id)
+        return Usage(jobs_completed=count, audio_seconds=round(seconds, 2))
+
+    @app.post(
         "/v1/transcribe",
         response_model=TranscribeResponse,
         tags=["transcription"],
         summary="Transcribe short audio (30 s or less) and wait for the text",
-        openapi_extra={
-            "requestBody": {
-                "required": True,
-                "content": {
-                    "multipart/form-data": {
-                        "schema": {
-                            "type": "object",
-                            "required": ["file"],
-                            "properties": {"file": {"type": "string", "format": "binary"}},
-                        }
-                    }
-                },
-            }
-        },
-        responses={
-            400: {"model": ErrorResponse, "description": "File cannot be decoded or is empty"},
-            413: {"model": ErrorResponse, "description": "Over 25 MB or over 30 s"},
-            415: {"model": ErrorResponse, "description": "Format not OGG, MP3, WAV or M4A"},
-            422: {"model": ErrorResponse, "description": "Missing file field"},
-        },
+        description=(
+            "Queues a job ahead of batch jobs and waits for it. If it is not done within "
+            "SYNC_WAIT_SECONDS, returns 202 with the job ID to poll instead."
+        ),
+        openapi_extra=UPLOAD_BODY,
+        responses={**UPLOAD_ERRORS, 202: {"model": JobCreated, "description": "Still running"}},
     )
-    async def transcribe(
-        request: Request, api_key: Annotated[ApiKey, Depends(require_api_key)]
-    ) -> TranscribeResponse:
-        # The form is read here, after the key check, rather than declared as a parameter:
-        # FastAPI reads declared bodies before dependencies run, so an unauthenticated
-        # client could make us receive 25 MB before getting a 401.
-        try:
-            form = await request.form(max_files=1, max_fields=1)
-        except StarletteHTTPException as exc:
-            raise ApiError(422, "validation_error", str(exc.detail)) from exc
-        try:
-            upload = form.get("file")
-            if not isinstance(upload, UploadFile):
-                raise ApiError(422, "validation_error", "Form field 'file' (the audio) is missing")
-            result, seconds = await run_in_threadpool(_transcribe_upload, request.app, upload)
-        finally:
-            await form.close()
-
-        return TranscribeResponse(
-            text=result.text,
-            segments=[{"start": s.start, "end": s.end, "text": s.text} for s in result.segments],
-            audio_seconds=round(seconds, 2),
-            model=result.model,
-        )
+    async def transcribe(request: Request, api_key: LimitedKey) -> Any:
+        job = await _submit_upload(request, api_key, SYNC_QUEUE)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + settings.sync_wait_seconds
+        while True:
+            job = await run_in_threadpool(_load_job, request, job.id)
+            if job is None:
+                raise ApiError(404, "job_not_found", "The job was deleted while waiting")
+            if job.status == JobStatus.DONE:
+                return TranscribeResponse(
+                    text=job.result_text or "",
+                    segments=job.segments,
+                    audio_seconds=round(job.audio_seconds, 2),
+                    model=job.model,
+                )
+            if job.status in (JobStatus.FAILED, JobStatus.EXPIRED):
+                raise ApiError(
+                    500,
+                    "internal_error",
+                    f"{job.error or 'Transcription failed'}. Request ID: {request_id(request)}",
+                )
+            if loop.time() >= deadline:
+                created = JobCreated(job_id=str(job.id), status=job.status)
+                return JSONResponse(created.model_dump(), status_code=202)
+            await asyncio.sleep(POLL_INTERVAL_S)
 
     return app
 
 
-def require_api_key(
+def authenticate(
     request: Request, x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None
 ) -> ApiKey:
-    """Check the X-API-Key header, then count the request against the key's rate limit."""
+    """Check the X-API-Key header."""
     if not x_api_key:
         raise ApiError(401, "unauthorized", "Missing X-API-Key header")
     with request.app.state.sessions() as session:
         key = find_active_key(session, x_api_key)
     if key is None:
         raise ApiError(401, "unauthorized", "Invalid or revoked API key")
+    return key
 
+
+AuthKey = Annotated[ApiKey, Depends(authenticate)]
+
+
+def rate_limited(request: Request, key: AuthKey) -> ApiKey:
+    """Count the request against the key's limit. Only submissions count: polling a job's
+    status is a cheap read, and a client polling once a second would use up 60/min alone."""
     retry_after = request.app.state.limiter.hit(key.id, key.rate_limit_per_min)
     if retry_after is not None:
         raise ApiError(
@@ -150,27 +221,91 @@ def require_api_key(
     return key
 
 
-def _transcribe_upload(app: FastAPI, upload: UploadFile) -> tuple[TranscriptResult, float]:
-    """Save, validate, convert and transcribe. Runs in a worker thread (it blocks)."""
-    settings: Settings = app.state.settings
-    with tempfile.TemporaryDirectory(prefix="asr-") as tmp:
-        # Our own file name, never the client's (NFR security: no path from user input).
-        src = Path(tmp) / "upload"
-        with src.open("wb") as out:
-            shutil.copyfileobj(upload.file, out, length=1024 * 1024)
+LimitedKey = Annotated[ApiKey, Depends(rate_limited)]
 
-        info = validate(src, max_bytes=settings.max_upload_bytes, max_seconds=MAX_SECONDS)
-        if info.duration_s > settings.sync_max_seconds:
+
+def job_out(job: Job) -> JobOut:
+    transcript = Transcript(text=" ".join(s["text"] for s in job.segments), segments=job.segments)
+    return JobOut(
+        job_id=str(job.id),
+        status=job.status,
+        audio_seconds=round(job.audio_seconds, 2),
+        attempts=job.attempts,
+        created_at=job.created_at,
+        started_at=job.started_at,
+        finished_at=job.finished_at,
+        result=transcript if job.status == JobStatus.DONE else None,
+        partial=transcript if job.status == JobStatus.RUNNING else None,
+        model=job.model,
+        error=job.error,
+    )
+
+
+async def _submit_upload(request: Request, api_key: ApiKey, queue: str) -> Job:
+    # The form is read here, after the key check, rather than declared as a parameter:
+    # FastAPI reads declared bodies before dependencies run, so an unauthenticated
+    # client could make us receive 25 MB before getting a 401.
+    form = await _read_form(request)
+    try:
+        upload = form.get("file")
+        if not isinstance(upload, UploadFile):
+            raise ApiError(422, "validation_error", "Form field 'file' (the audio) is missing")
+        return await run_in_threadpool(_save_and_queue, request, api_key, upload, queue)
+    finally:
+        await form.close()
+
+
+async def _read_form(request: Request) -> FormData:
+    try:
+        return await request.form(max_files=1, max_fields=1)
+    except StarletteHTTPException as exc:
+        raise ApiError(422, "validation_error", str(exc.detail)) from exc
+
+
+def _save_and_queue(request: Request, api_key: ApiKey, upload: UploadFile, queue: str) -> Job:
+    """Save the upload under our own name, validate it, record the job and queue it."""
+    settings: Settings = request.app.state.settings
+    job_id = uuid.uuid4()
+    path = audio_file_for(settings.audio_dir, job_id)
+    try:
+        with path.open("wb") as out:
+            shutil.copyfileobj(upload.file, out, length=1024 * 1024)
+        info = validate(path, max_bytes=settings.max_upload_bytes, max_seconds=MAX_SECONDS)
+        if queue == SYNC_QUEUE and info.duration_s > settings.sync_max_seconds:
             raise ApiError(
                 413,
                 "file_too_large",
                 f"Audio is {info.duration_s:.0f} s; /v1/transcribe accepts up to "
-                f"{settings.sync_max_seconds:.0f} s",
+                f"{settings.sync_max_seconds:.0f} s. Use POST /v1/jobs for longer audio",
             )
-        wav = to_wav_16k_mono(src, Path(tmp) / "audio.wav")
-        with app.state.model_lock:
-            result = app.state.transcriber.transcribe(wav)
-    return result, info.duration_s
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+    job = Job(
+        id=job_id,
+        api_key_id=api_key.id,
+        status=JobStatus.QUEUED,
+        queue=queue,
+        audio_path=str(path),
+        audio_seconds=info.duration_s,
+        segments=[],
+        attempts=0,
+    )
+    with request.app.state.sessions() as s:
+        s.add(job)
+        s.commit()
+    try:
+        request.app.state.queues.enqueue(job)
+    except redis.RedisError:
+        # The job is safe in the database; the maintenance task will send it later.
+        log.warning("Redis unavailable; job %s will be queued by maintenance", job.id)
+    return job
+
+
+def _load_job(request: Request, job_id: uuid.UUID) -> Job | None:
+    with request.app.state.sessions() as s:
+        return s.get(Job, job_id)
 
 
 class RequestIdMiddleware:

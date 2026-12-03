@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Protocol
 
 from app.audio import SAMPLE_RATE, load_wav
+from app.chunking import plan_chunks
 
 
 @dataclass(frozen=True)
@@ -77,7 +78,9 @@ class MMSTranscriber:
     """Meta MMS (wav2vec2 + CTC) with the Amharic adapter. faster-whisper cannot run
     this architecture, which is why the Transcriber interface exists."""
 
-    CHUNK_SECONDS = 30  # CTC models take the whole input at once; chunk to bound memory
+    # CTC models take the whole input at once. On a 128 s file, one pass gave CER 41%;
+    # ~20 s chunks cut at quiet points gave 9.0% (blind 30 s cuts: 13.9%). See decisions.md.
+    CHUNK_SECONDS = 20
 
     def __init__(
         self, model_id: str = "facebook/mms-1b-all", lang: str = "amh", int8: bool = False
@@ -109,19 +112,19 @@ class MMSTranscriber:
 
     def transcribe(self, wav_path: Path) -> TranscriptResult:
         audio = load_wav(wav_path)
-        step = self.CHUNK_SECONDS * SAMPLE_RATE
         segs: list[Segment] = []
-        for offset in range(0, len(audio), step):
-            chunk = audio[offset : offset + step]
-            inputs = self._processor(chunk, sampling_rate=SAMPLE_RATE, return_tensors="pt")
+        for start, end in plan_chunks(audio, target_s=self.CHUNK_SECONDS):
+            inputs = self._processor(
+                audio[start:end], sampling_rate=SAMPLE_RATE, return_tensors="pt"
+            )
             with self._torch.inference_mode():
                 logits = self._model(**inputs).logits
             ids = self._torch.argmax(logits, dim=-1)[0]
             text = self._processor.decode(ids).strip()
             if text:
-                start = offset / SAMPLE_RATE
-                end = start + len(chunk) / SAMPLE_RATE
-                segs.append(Segment(round(start, 2), round(end, 2), text))
+                segs.append(
+                    Segment(round(start / SAMPLE_RATE, 2), round(end / SAMPLE_RATE, 2), text)
+                )
         return TranscriptResult(text=" ".join(s.text for s in segs), segments=segs, model=self.name)
 
 

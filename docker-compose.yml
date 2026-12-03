@@ -1,0 +1,30 @@
+# Development services. Phase 5 adds the api, worker and bot containers.
+#   docker compose up -d
+services:
+  redis:
+    image: redis:7-alpine
+    # Append-only file: queued messages survive a Redis restart.
+    command: ["redis-server", "--appendonly", "yes"]
+    ports: ["127.0.0.1:6379:6379"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      # Local development only; production credentials come from .env (Phase 5).
+      POSTGRES_USER: asr
+      POSTGRES_PASSWORD: asr
+      POSTGRES_DB: asr
+    # 5433 on the host: 5432 is often taken by a locally installed PostgreSQL.
+    ports: ["127.0.0.1:5433:5432"]
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "asr"]
+      interval: 5s
+
+volumes:
+  redis-data:
+  postgres-data:

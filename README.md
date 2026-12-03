@@ -1,7 +1,7 @@
 # Amharic ASR Service
 
 Amharic speech-to-text as a REST API, with a Telegram bot as its first client.
-Learning project, built in phases. **Status: Phase 2 (REST API).**
+Learning project, built in phases. **Status: Phase 3 (async jobs).**
 
 ## Setup
 
@@ -21,15 +21,25 @@ uv run python -m app.cli note.ogg --model whisper:small
 
 Models: `fake`, `whisper[:size|hf-id|path]`, `mms[:hf-id]`, `mms-int8[:hf-id]`.
 
-## Run the API
+## Run the service
 
-Needs Redis for rate limits (without it, requests are allowed and a warning is logged).
+Four processes: the API, one or more workers, a maintenance loop, plus Redis and PostgreSQL.
 
 ```bash
-docker run -d --name asr-redis -p 127.0.0.1:6379:6379 redis:7-alpine
-uv run python scripts/manage_keys.py create --name me     # prints the key once
-uv run uvicorn app.main:app                               # loads MMS int8, about 20 s
+docker compose up -d                                  # Redis (port 6379) + PostgreSQL (port 5433)
+uv run alembic upgrade head                           # create or update the tables
+uv run python scripts/manage_keys.py create --name me # prints the key once
+
+uv run uvicorn app.main:app                           # API on :8000 (no model; starts instantly)
+uv run python -m worker.main                          # a worker; loads MMS, about 30 s
+uv run python -m worker.maintenance                   # reaps stuck jobs, deletes old data
 ```
+
+Run more workers for more capacity. Each worker uses `WORKER_THREADS` CPU threads (default 3,
+right for 2 workers on 8 cores: cores / workers - 1) at lower priority (`WORKER_NICE`, default
+10), so busy workers never starve the API (see [docs/decisions.md](docs/decisions.md)).
+
+### Short audio (30 s or less): wait for the text
 
 ```bash
 curl -X POST localhost:8000/v1/transcribe -H "X-API-Key: amh_..." -F "file=@note.ogg"
@@ -40,19 +50,45 @@ curl -X POST localhost:8000/v1/transcribe -H "X-API-Key: amh_..." -F "file=@note
  "audio_seconds": 5.29, "model": "mms-int8:mms-1b-all:amh"}
 ```
 
-`/v1/transcribe` takes audio of 30 s or less. Errors always have the shape
-`{"error": {"code": "...", "message": "..."}}`. Interactive docs: http://localhost:8000/docs.
+If the workers are too busy to finish within 60 s, it returns `202` with a `job_id` to poll.
+
+### Long audio (up to 5 minutes): submit a job, then poll
+
+```bash
+curl -X POST localhost:8000/v1/jobs -H "X-API-Key: amh_..." -F "file=@talk.ogg"
+# {"job_id": "eeb68855-...", "status": "queued"}
+
+curl localhost:8000/v1/jobs/eeb68855-... -H "X-API-Key: amh_..."
+# status: queued -> running (with "partial" text so far) -> done (with "result") or failed
+```
+
+`DELETE /v1/jobs/{id}` deletes a job and its audio. `GET /v1/usage` returns completed jobs
+and audio seconds for your key. Audio is deleted as soon as it is transcribed; results are
+cleared after 24 hours (status `expired`).
+
+Errors always have the shape `{"error": {"code": "...", "message": "..."}}`.
+Interactive docs: http://localhost:8000/docs.
 
 | Setting | Default |
 | --- | --- |
-| `TRANSCRIBER` | `mms-int8` (`fake` for development without a model) |
-| `DATABASE_URL` | `sqlite:///data/app.db` |
+| `DATABASE_URL` | `postgresql+psycopg://asr:asr@localhost:5433/asr` (docker-compose.yml) |
 | `REDIS_URL` | `redis://localhost:6379/0` |
-| `RATE_LIMIT_PER_MIN` | `60` (default for new keys) |
-| `SYNC_MAX_SECONDS` | `30` |
-| `MAX_UPLOAD_BYTES` | `26214400` (25 MB) |
+| `TRANSCRIBER` | `mms-int8` (`fake` for development without a model) |
+| `AUDIO_DIR` | `data/audio` |
+| `RATE_LIMIT_PER_MIN` | `60`: default for new keys; counts submissions, not status polls |
+| `SYNC_MAX_SECONDS` / `SYNC_WAIT_SECONDS` | `30` / `60` |
+| `MAX_RETRIES` | `3` (then the job fails with a reason) |
+| `WORKER_THREADS` / `WORKER_NICE` | `3` / `10` |
+| `STUCK_AFTER_SECONDS` | `300`: a running job with no progress for this long is retried |
+| `RETENTION_HOURS` | `24` |
 
-Manage keys with `scripts/manage_keys.py create | list | revoke <id>`.
+Every field of [app/config.py](app/config.py) can be set by its upper-case name.
+
+### Load test
+
+```bash
+uv run python scripts/load_test.py --key amh_... --n 10 data/smoke/audio/*.wav
+```
 
 ## Evaluate models
 
@@ -87,8 +123,12 @@ is light (570 MB), but makes 3x more character errors than MMS.
 ## Development
 
 ```bash
-uv run pytest --cov=app
+uv run pytest --cov=app --cov=worker
 uv run ruff check . && uv run ruff format --check .
+
+# Same tests on PostgreSQL (needs `docker compose up -d`; the test database is emptied first)
+docker compose exec postgres createdb -U asr asr_test   # once
+TEST_DATABASE_URL=postgresql+psycopg://asr:asr@localhost:5433/asr_test uv run pytest
 ```
 
 Design choices are logged in [docs/decisions.md](docs/decisions.md).

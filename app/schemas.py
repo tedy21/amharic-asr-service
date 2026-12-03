@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel
+from datetime import UTC, datetime
+
+from pydantic import BaseModel, field_serializer
 
 
 class Health(BaseModel):
@@ -15,11 +17,43 @@ class SegmentOut(BaseModel):
     text: str
 
 
-class TranscribeResponse(BaseModel):
+class Transcript(BaseModel):
     text: str
     segments: list[SegmentOut]
+
+
+class TranscribeResponse(Transcript):
     audio_seconds: float
-    model: str
+    model: str | None
+
+
+class JobCreated(BaseModel):
+    job_id: str
+    status: str
+
+
+class JobOut(BaseModel):
+    job_id: str
+    status: str  # queued, running, done, failed or expired
+    audio_seconds: float
+    attempts: int
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    result: Transcript | None = None  # when done
+    partial: Transcript | None = None  # while running: the chunks finished so far
+    model: str | None = None
+    error: str | None = None
+
+    @field_serializer("created_at", "started_at", "finished_at")
+    def _utc(self, value: datetime | None) -> str | None:
+        # Stored as naive UTC; say so explicitly in the output.
+        return value.replace(tzinfo=UTC).isoformat() if value else None
+
+
+class Usage(BaseModel):
+    jobs_completed: int
+    audio_seconds: float
 
 
 class ErrorDetail(BaseModel):

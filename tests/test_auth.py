@@ -1,5 +1,4 @@
 import fakeredis
-import pytest
 import redis
 
 from app.auth import (
@@ -12,13 +11,7 @@ from app.auth import (
     list_keys,
     revoke_key,
 )
-from app.models import make_session_factory
 from scripts.manage_keys import main as manage_keys
-
-
-@pytest.fixture
-def sessions(tmp_path):
-    return make_session_factory(f"sqlite:///{tmp_path}/keys.db")
 
 
 def test_generated_keys_are_unique_and_prefixed():
@@ -65,8 +58,8 @@ def test_rate_limiter_fails_open_when_redis_is_down():
     assert RateLimiter(broken).hit(1, 1) is None
 
 
-def test_manage_keys_cli(tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path}/cli.db")
+def test_manage_keys_cli(db_url, monkeypatch, capsys):
+    monkeypatch.setenv("DATABASE_URL", db_url)
 
     assert manage_keys(["list"]) == 0
     assert "No keys yet" in capsys.readouterr().out

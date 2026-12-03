@@ -2,35 +2,10 @@
 
 from pathlib import Path
 
-import fakeredis
 import pytest
 from fastapi.testclient import TestClient
 
 from app.auth import create_key, revoke_key
-from app.config import Settings
-from app.main import create_app
-from app.transcriber import FakeTranscriber
-
-
-@pytest.fixture
-def make_client(tmp_path):
-    clients = []
-
-    def _make(transcriber=None, **overrides) -> TestClient:
-        settings = Settings(database_url=f"sqlite:///{tmp_path}/api.db", **overrides)
-        app = create_app(
-            settings,
-            transcriber=transcriber or FakeTranscriber(),
-            redis_client=fakeredis.FakeRedis(),
-        )
-        client = TestClient(app, raise_server_exceptions=False)
-        client.__enter__()  # run the lifespan (creates tables, loads the transcriber)
-        clients.append(client)
-        return client
-
-    yield _make
-    for c in clients:
-        c.__exit__(None, None, None)
 
 
 def new_key(client: TestClient, rate_limit: int = 60) -> str:
@@ -189,12 +164,32 @@ def test_internal_error_includes_request_id(make_client, tone):
         def transcribe(self, wav_path):
             raise RuntimeError("model crashed")
 
-    client = make_client(transcriber=Broken())
+    client = make_client(transcriber=Broken(), max_retries=0)
     resp = post_file(client, new_key(client), tone())
     assert_error(resp, 500, "internal_error")
     rid = resp.headers["X-Request-ID"]
     assert rid in resp.json()["error"]["message"]
     assert "model crashed" not in resp.text  # internals stay in the logs
+
+
+def test_sync_returns_202_with_job_id_when_worker_is_slow(make_client, tone):
+    # No worker runs (queue_async=True), so the wait times out.
+    client = make_client(queue_async=True, sync_wait_seconds=0.3)
+    resp = post_file(client, new_key(client), tone())
+    assert resp.status_code == 202
+    assert resp.json()["status"] == "queued"
+    job_id = resp.json()["job_id"]
+    assert client.get(f"/v1/jobs/{job_id}", headers=resp.request.headers).status_code == 200
+
+
+def test_uploads_are_deleted_after_transcription(client, key, tone, settings):
+    assert post_file(client, key, tone()).status_code == 200
+    assert list(settings.audio_dir.iterdir()) == []
+
+
+def test_rejected_uploads_are_not_kept(client, key, settings):
+    post_file(client, key, data=b"garbage" * 100)
+    assert list(settings.audio_dir.iterdir()) == []
 
 
 def test_unknown_path_uses_error_shape(client):

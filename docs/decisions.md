@@ -2,6 +2,75 @@
 
 One entry per design choice: what we chose, what we rejected, and why. Newest first.
 
+## 2026-12-03 · Chunk size by measurement; worker CPU settings in code
+
+128 s file (12 FLEURS dev clips joined), MMS int8, normalized:
+
+| Chunking | Chunks | CER | WER | RTF |
+| --- | --- | --- | --- | --- |
+| none (whole file) | 1 | 41.3% | 74.2% | 0.81 |
+| blind cuts every 30 s | 5 | 13.9% | 39.0% | 0.36 |
+| quiet-point cuts ~10 s | 13 | 12.3% | 40.7% | 0.31 |
+| quiet-point cuts ~15 s | 9 | 9.2% | 30.8% | 0.31 |
+| **quiet-point cuts ~20 s** | **6** | **9.0%** | **30.2%** | **0.35** |
+| quiet-point cuts ~30 s | 5 | 11.0% | 32.4% | 0.34 |
+
+Kept 20 s. MMS falls apart on long input (CER 41% in one pass), and cutting at the
+quietest point beats cutting blind (11.0% vs 13.9% at 30 s). `MMSTranscriber` itself now
+uses the same quiet-point chunks, so the CLI and the evaluation script get them too
+(before, they cut blindly every 30 s).
+
+Worker CPU limits moved from the shell (`OMP_NUM_THREADS=3 nice -n 10`) into settings,
+`WORKER_THREADS=3` and `WORKER_NICE=10`, applied by `worker.main` before the model loads.
+Checked: PyTorch reports 3 threads; workers run at nice 10.
+
+Load-test numbers on this laptop vary with free memory: with other apps open, two MMS
+workers push it into swap. Same code, three runs: submit p95 254 / 914 / 353 ms, speed
+3.7x / 2.1x / 2.2x real time, **0 failures every time**. The first job after a pause is
+slowest (model pages come back from swap). A dedicated server with 4 to 8 GB for the
+workers will not have this problem; re-measure there in Phase 5.
+
+Tests now also cover the real RQ path (SimpleWorker, scheduler-delayed retries, sync
+queue first, Redis down at submit), two workers racing for one job, and run on
+PostgreSQL as well as SQLite (`TEST_DATABASE_URL`).
+
+## 2026-12-03 · Phase 3: jobs, workers and recovery
+
+- **The database is the source of truth.** A job is a row in PostgreSQL; Redis/RQ only carries
+  "work on job X" messages. If Redis loses them (restart, or the API could not reach it at
+  submit), maintenance finds queued jobs with no live message and re-sends them. Redis also
+  runs with AOF so messages usually survive anyway.
+- **Every worker write is conditional** on (id, attempts, status). A worker whose job was
+  deleted, or handed to another worker, matches no row and stops. Duplicate messages are
+  therefore harmless, and no "exactly once" machinery is needed.
+- **Retries:** our own, not RQ's: up to 3 retries (4 attempts) with 10/30/60 s delays, then
+  `failed` with a reason. Bad audio fails at once (a retry would not help). A worker that dies
+  mid-job (no heartbeat for 5 min) is reaped by maintenance and counts as an attempt.
+- **Chunking:** audio is cut into ~20 s chunks at the quietest 50 ms within ±5 s of each
+  boundary (no VAD model yet). Segments are saved after each chunk: that is the partial result
+  the Telegram bot will show, and the heartbeat. Memory stays flat for 5-minute files.
+- **Two queues:** `sync` (someone is waiting on `/v1/transcribe`) is served before `batch`.
+- **SimpleWorker** (no fork per job), so each worker loads the model once, not per job.
+- **Rate limit counts submissions only.** Polling a job once a second would otherwise use up
+  60/min on its own.
+- **Workers get `OMP_NUM_THREADS=3` and `nice -n 10`.** By default each PyTorch process uses
+  every core: two workers on 8 cores starved the API, and submit p95 rose to 1.6 s. Capping
+  threads and lowering worker priority brought it to 254 ms and also raised throughput.
+- **Times are naive UTC** in the database, so SQLite (tests) and PostgreSQL behave the same.
+  The API adds `+00:00` when it returns them.
+
+Load test (10 FLEURS clips at once, 112 s of audio, 2 workers, laptop with 8 cores):
+
+| Workers | Failures | Submit p50 / p95 | Wall time | Speed |
+| --- | --- | --- | --- | --- |
+| default threads | 0 | 604 / 629 ms | 49.2 s | 2.3x real time |
+| 3 threads each | 0 | 1554 / 1589 ms | 38.3 s | 2.9x |
+| **3 threads, `nice -n 10`** | **0** | **226 / 254 ms** | **30.0 s** | **3.7x** |
+
+Submit alone (no workers running), 10 at once: 150 to 230 ms.
+Crash test: killed a worker (`kill -9`) 2 chunks into a 128 s job; maintenance re-queued it,
+another worker finished it on attempt 2 with all 128 s transcribed.
+
 ## 2026-12-03 · Phase 2 API choices
 
 - **Keys:** `amh_` + 256 random bits, stored as SHA-256 with a 12-character display prefix.
