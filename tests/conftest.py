@@ -5,6 +5,7 @@ import uuid
 from pathlib import Path
 
 import fakeredis
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
@@ -15,6 +16,13 @@ from app.jobs import BATCH_QUEUE, JobQueues, audio_file_for
 from app.main import create_app
 from app.models import Base, Job, JobStatus, make_engine, make_session_factory
 from app.transcriber import FakeTranscriber
+from bot.api_client import API_KEY_HEADER, AsrApiClient
+from bot.config import BotSettings
+from bot.deps import BotDeps
+from bot.limits import UserRateLimiter
+from bot.store import BotStore
+from bot.throttle import EditThrottle
+from tests.bot_fakes import FakeApi
 from worker import tasks
 
 
@@ -159,3 +167,57 @@ def make_job(sessions, settings, api_key_id, tone):
         return job
 
     return _make
+
+
+# --- Telegram bot fixtures -----------------------------------------------------------
+
+
+@pytest.fixture
+async def bot_store(tmp_path):
+    store = await BotStore.open(tmp_path / "bot" / "bot.sqlite3")
+    yield store
+    await store.close()
+
+
+@pytest.fixture
+def bot_settings(tmp_path):
+    return BotSettings(
+        telegram_token="123:test",
+        api_key="amh_test",
+        bot_db_path=tmp_path / "bot.sqlite3",
+        poll_interval_seconds=0,  # Scripted jobs advance on every poll; no need to wait.
+    )
+
+
+@pytest.fixture
+def fake_api():
+    return FakeApi()
+
+
+@pytest.fixture
+def bot_deps(bot_settings, bot_store, fake_api):
+    return BotDeps(
+        settings=bot_settings,
+        store=bot_store,
+        api=fake_api,
+        throttle=EditThrottle(interval=0),
+        limiter=UserRateLimiter(bot_settings.user_limit_per_hour),
+    )
+
+
+@pytest.fixture
+async def asr_api(make_client, sessions):
+    """The bot's real API client, talking to the real API app in-process with a valid key.
+    Jobs run inline on the fake model, so they are done when submit returns."""
+    app = make_client().app
+    with sessions() as s:
+        plain = create_key(s, "bot", 60)[1]
+    client = AsrApiClient(
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://api",
+            headers={API_KEY_HEADER: plain},
+        )
+    )
+    yield client
+    await client.close()
