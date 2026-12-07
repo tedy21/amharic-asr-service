@@ -27,6 +27,7 @@ Four processes: the API, one or more workers, a maintenance loop, plus Redis and
 
 ```bash
 docker compose up -d                                  # Redis (port 6379) + PostgreSQL (port 5433)
+export DATABASE_URL=postgresql+psycopg://asr:asr@localhost:5433/asr   # required, no default
 uv run alembic upgrade head                           # create or update the tables
 uv run python scripts/manage_keys.py create --name me # prints the key once
 
@@ -71,7 +72,7 @@ Interactive docs: http://localhost:8000/docs.
 
 | Setting | Default |
 | --- | --- |
-| `DATABASE_URL` | `postgresql+psycopg://asr:asr@localhost:5433/asr` (docker-compose.yml) |
+| `DATABASE_URL` | required: the API, workers, maintenance and scripts refuse to start without it |
 | `REDIS_URL` | `redis://localhost:6379/0` |
 | `TRANSCRIBER` | `mms-int8` (`fake` for development without a model) |
 | `AUDIO_DIR` | `data/audio` |

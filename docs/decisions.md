@@ -250,3 +250,35 @@ replaces black, so one tool covers lint and format.
   exists. If not, the bot deletes the just-created job through the API and stops.
 - **`store.jobs_since` removed:** nothing counts stored jobs any more.
 
+## 2026-12-07 · Architecture review fixes (P1 and P2)
+
+An architecture review against Clean Architecture found the dependency direction sound
+(core audio/model code imports no framework, the API never imports model code, the bot
+imports nothing from `app/`) but rules scattered in a few places. A full Clean
+Architecture rebuild (separate entities, repository interfaces, use-case classes) was
+rejected as overengineering for this size; these targeted fixes were made instead.
+
+- **Decoder timeouts are bad audio.** ffprobe/ffmpeg timeouts raised
+  `TimeoutExpired`: a 500 in the API and three retries in the worker. They are now
+  `InvalidAudio`: 400, and the job fails at once.
+- **`DATABASE_URL` is required.** It used to default to the development database and its
+  weak password, so a deployment that forgot it would start anyway. Every entry point
+  calls `Settings.check()`.
+- **Environment values are parsed, not cast.** `bool("false")` is `True`; booleans now
+  accept true/false, yes/no, on/off, 1/0, and an unreadable value names its variable.
+  The bot has its own copy of the parser on purpose (it must not import `app/`).
+- **One owner for job status: `app/job_lifecycle.py`.** Claim, progress, finish, fail,
+  requeue and expire, plus the retry rule (`can_retry`), were spread over
+  `worker/tasks.py` and `worker/maintenance.py`, with the retry rule and the
+  "still this attempt" UPDATE duplicated. Both now call the lifecycle module.
+- **Chunking in one place: `app.chunking.transcribe_in_chunks`.** The worker split audio
+  by `CHUNK_SECONDS` and MMS split it again by a hard-coded 20 s, so the setting could
+  not take effect. Models now transcribe what they are given; the worker, the CLI and
+  the evaluation all chunk through the same function.
+- **`app/main.py` holds routes only.** The upload use case is `app.jobs.submit_job`
+  (plain arguments, no `Request`, testable without HTTP); middleware and the API-key
+  dependencies have their own modules.
+- **Left as is:** `app/` is both the shared core (audio, models, jobs) and the API. The
+  worker imports the core from it. Splitting packages would be churn without a problem
+  to solve; revisit if the worker ever ships separately.
+
