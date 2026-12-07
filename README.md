@@ -1,7 +1,7 @@
 # Amharic ASR Service
 
 Amharic speech-to-text as a REST API, with a Telegram bot as its first client.
-Learning project, built in phases. **Status: Phase 3 (async jobs).**
+Learning project, built in phases. **Status: Phase 4 (Telegram bot).**
 
 ## Setup
 
@@ -90,6 +90,38 @@ Every field of [app/config.py](app/config.py) can be set by its upper-case name.
 uv run python scripts/load_test.py --key amh_... --n 10 data/smoke/audio/*.wav
 ```
 
+## Telegram bot
+
+A client of the API like any other: it needs an API key, not the database.
+
+```bash
+uv run python scripts/manage_keys.py create --name telegram-bot --rate-limit 600
+TELEGRAM_TOKEN=123:ABC... API_KEY=amh_... uv run python -m bot.main
+```
+
+`/start` shows the Terms of Use and Privacy Policy. No audio is processed until the user
+taps "I accept". The bot keeps its own SQLite file (`BOT_DB_PATH`, default
+`data/bot.sqlite3`) with only Telegram user IDs, consent times and job IDs.
+
+Send a voice note (or an audio file) of up to 5 minutes. The bot replies with a
+placeholder, submits the audio to `POST /v1/jobs`, and edits that message as text
+arrives, at most once per second per chat. Long transcripts continue in further messages.
+
+`/help` lists the limits. `/deleteme` asks for confirmation, deletes the user's jobs
+through the API, then their rows in the bot's store. If the API is down part-way, what is
+left is kept and `/deleteme` can be sent again.
+
+| Setting | Default |
+| --- | --- |
+| `TELEGRAM_TOKEN` / `API_KEY` | required |
+| `API_URL` | `http://localhost:8000` |
+| `BOT_DB_PATH` | `data/bot.sqlite3` |
+| `USER_LIMIT_PER_HOUR` | `10` voice notes per Telegram user |
+| `MAX_AUDIO_SECONDS` | `300`, refused before downloading |
+| `POLL_INTERVAL_SECONDS` | `1.0` between job polls |
+| `JOB_WAIT_SECONDS` | `900` before telling the user to try later |
+| `EDIT_INTERVAL_SECONDS` | `1.0` between edits in one chat |
+
 ## Evaluate models
 
 ```bash
@@ -123,7 +155,7 @@ is light (570 MB), but makes 3x more character errors than MMS.
 ## Development
 
 ```bash
-uv run pytest --cov=app --cov=worker
+uv run pytest --cov=app --cov=worker --cov=bot
 uv run ruff check . && uv run ruff format --check .
 
 # Same tests on PostgreSQL (needs `docker compose up -d`; the test database is emptied first)

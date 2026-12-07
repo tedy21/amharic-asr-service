@@ -2,6 +2,29 @@
 
 One entry per design choice: what we chose, what we rejected, and why. Newest first.
 
+## 2026-12-07 · Phase 4: bot structure and its own store
+
+- **The bot is a client, in its own package (`bot/`).** It imports nothing from `app/` or
+  `worker/` and never sees the API's database, so it can run on another machine with
+  nothing but a URL and an API key.
+- **Layers:** `handlers/` (one module per feature: Telegram in, Telegram out) → `store.py`
+  (the only code that writes SQL) and `api_client.py` (the only code that calls the API). `handlers/__init__.py` is the
+  only place that routes commands, so the full command list is in one file.
+- **Dependencies are one typed object (`BotDeps`)** in `bot_data`, not loose keys.
+  Handlers get them with `get_deps(context)`; tests pass a `BotDeps` with fakes.
+- **Async SQLite (aiosqlite).** Every chat is served from one event loop, so one blocking
+  query would delay all of them. The store opens in `post_init` and closes in
+  `post_shutdown`.
+- **Schema versioned with `PRAGMA user_version`**, with each migration in its own
+  transaction. Alembic would be heavy for two tables, but the store will gain columns, and
+  a file from newer code is refused instead of misread.
+- **Consent is recorded once.** Accepting again keeps the first time. The accept button
+  replaces its message, so it cannot be tapped twice.
+- **Scaling limit:** long polling allows one bot process per token. That is plenty here,
+  because the bot only waits on the API and the workers do the heavy work. If it ever is
+  not, switch to webhooks behind Caddy and move the store to PostgreSQL. Handlers would not
+  change.
+
 ## 2026-12-03 · Chunk size by measurement; worker CPU settings in code
 
 128 s file (12 FLEURS dev clips joined), MMS int8, normalized:
@@ -185,3 +208,45 @@ Otherwise we would be picking the model on the data we report on.
 
 uv for dependencies (lock file, fast installs, CPU-only torch index). `ruff format`
 replaces black, so one tool covers lint and format.
+
+## 2026-12-07 · Phase 4: voice note → job → live edits
+
+- **The API client returns the bot's own types** (`JobView`, `JobState`), not `app/`
+  schemas, and raises one `ApiError` carrying the API's error code, network failures
+  included (`unavailable`). Handlers map codes to messages in one `match`.
+- **Polling is separate from Telegram** (`job_watch.py`). It yields only when the state or
+  text changes, so the message is edited only when there is news. Up to 3 failed polls in
+  a row (network or 5xx) are tolerated; a 4xx ends the wait at once.
+- **One edit throttle per bot, keyed by chat** (`throttle.py`). It hands out time slots,
+  so two voice notes in one chat share the one-edit-per-second budget, and a Telegram
+  `RetryAfter` pushes the chat's next slot back. Progress edits that hit a flood limit are
+  skipped (the next poll has newer text); the final edit waits and retries once.
+- **The handler runs with `block=False`.** Following a job takes minutes; without it, one
+  voice note would hold up every other chat's updates.
+- **Checks before downloading:** consent, duration (5 minutes, the API's limit) and
+  Telegram's 20 MB download limit, so obviously refused notes cost no bandwidth.
+- **The placeholder always ends in a final message.** Every failure path, unexpected ones
+  included, replaces "Transcribing…" with a reason.
+- **Over 4096 characters:** the progress view shows the newest text; the final text is
+  split between words over several messages.
+- **Logs:** job IDs only. `aiosqlite` logs SQL parameters (Telegram user IDs) at DEBUG, so
+  `bot/main.py` pins it to WARNING, as it does `httpx` (whose URLs carry the bot token).
+
+## 2026-12-07 · Phase 4: /deleteme and the per-user limit
+
+- **The per-user limit is counted in memory, not in `bot_jobs`.** Counting stored job rows
+  let a user reset their limit with /deleteme and accepting again. The in-memory window
+  survives /deleteme and leaves nothing about a deleted user on disk. Trade-off: a restart
+  resets the counts. Users cannot trigger one, and the API key's rate limit still caps the
+  bot. Rejected: a persistent table keyed by a hashed user ID, which needs a secret and
+  still leaves data on disk after "delete everything". The privacy policy says the times
+  of the last hour's notes are kept in memory.
+- **Counted after the length checks.** A note refused for its length does not use a slot;
+  one the API refuses (unreadable audio) does, so retrying bad files is limited too.
+- **/deleteme asks first** (destructive, and it ends consent). On confirm it deletes each
+  job through the API, dropping each row only after the API confirms, then the user row.
+  If the API is down part-way, the rest is kept and the user is told to send /deleteme again.
+- **A note in flight during /deleteme:** `add_job` records the job only if the user still
+  exists. If not, the bot deletes the just-created job through the API and stops.
+- **`store.jobs_since` removed:** nothing counts stored jobs any more.
+
