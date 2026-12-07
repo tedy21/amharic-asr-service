@@ -27,6 +27,7 @@ import jiwer
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.audio import probe, to_wav_16k_mono  # noqa: E402
+from app.chunking import transcribe_in_chunks  # noqa: E402
 from app.normalize import clean_whitespace, normalize  # noqa: E402
 from app.transcriber import get_transcriber  # noqa: E402
 
@@ -77,7 +78,7 @@ def run_model(spec: str, wavs: list[str], durations: list[float]) -> ModelRun:
     hyps: list[str] = []
     t1 = time.perf_counter()
     for i, wav in enumerate(wavs, 1):
-        hyps.append(transcriber.transcribe(Path(wav)).text)
+        hyps.append(transcribe_in_chunks(transcriber, Path(wav)).text)
         print(f"  [{spec}] {i}/{len(wavs)}", file=sys.stderr, flush=True)
     run_s = time.perf_counter() - t1
 

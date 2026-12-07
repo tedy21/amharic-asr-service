@@ -110,6 +110,17 @@ def test_settings_from_env(monkeypatch, tmp_path):
     settings.check()
 
 
+def test_settings_parse_booleans_and_refuse_bad_numbers():
+    from bot.config import parse_env_value
+
+    assert parse_env_value(bool, "x", "false") is False
+    assert parse_env_value(bool, "x", "Yes") is True
+    with pytest.raises(SystemExit, match="POLL_INTERVAL_SECONDS must be a float"):
+        parse_env_value(float, "poll_interval_seconds", "fast")
+    with pytest.raises(SystemExit, match="X must be true or false"):
+        parse_env_value(bool, "x", "maybe")
+
+
 def test_settings_check_names_missing_values():
     with pytest.raises(SystemExit, match="TELEGRAM_TOKEN, API_KEY"):
         BotSettings().check()

@@ -22,7 +22,11 @@ target_metadata = Base.metadata
 
 def database_url() -> str:
     # Tests pass the URL in directly; otherwise use the app's settings.
-    return config.get_main_option("sqlalchemy.url") or Settings.from_env().database_url
+    if url := config.get_main_option("sqlalchemy.url"):
+        return url
+    settings = Settings.from_env()
+    settings.check()
+    return settings.database_url
 
 
 def run_migrations_offline() -> None:

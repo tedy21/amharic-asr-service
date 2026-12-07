@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.config import Settings
+from app.config import Settings, parse_env_value
 from worker.main import apply_cpu_limits
 
 
@@ -38,8 +38,40 @@ def test_settings_from_env(monkeypatch):
     assert (s.worker_threads, s.retention_hours, str(s.audio_dir)) == (2, 1.5, "/tmp/x")
 
 
-def test_mms_transcribes_in_quiet_point_chunks(tmp_path, tone):
-    """MMSTranscriber with a stub model: each chunk is decoded once, with the right times."""
+def test_settings_refuse_to_start_without_a_database(monkeypatch):
+    # No silent fallback to the development database and its weak password.
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with pytest.raises(SystemExit, match="Set DATABASE_URL"):
+        Settings.from_env().check()
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///x.db")
+    Settings.from_env().check()
+
+
+async def test_api_does_not_start_without_a_database(tmp_path):
+    from app.main import create_app
+
+    app = create_app(Settings(audio_dir=tmp_path))
+    with pytest.raises(SystemExit, match="DATABASE_URL"):
+        async with app.router.lifespan_context(app):
+            pass
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("true", True), ("ON", True), ("1", True), ("false", False), ("no", False)],
+)
+def test_booleans_from_env_are_parsed_not_cast(raw, expected):
+    assert parse_env_value(bool, "flag", raw) is expected
+
+
+@pytest.mark.parametrize(("kind", "raw"), [(bool, "maybe"), (int, "ten"), (float, "1,5")])
+def test_unclear_env_values_are_refused_with_the_variable_name(kind, raw):
+    with pytest.raises(SystemExit, match="FLAG must be"):
+        parse_env_value(kind, "flag", raw)
+
+
+def test_mms_decodes_what_it_is_given_in_one_pass(tmp_path, tone):
+    """MMSTranscriber with a stub model. Splitting is transcribe_in_chunks' job, not its own."""
     torch = pytest.importorskip("torch")
     from app.audio import to_wav_16k_mono
     from app.transcriber import MMSTranscriber
@@ -52,7 +84,7 @@ def test_mms_transcribes_in_quiet_point_chunks(tmp_path, tone):
             return {"input_values": torch.zeros(1, len(audio))}
 
         def decode(self, ids):
-            return f"chunk{len(calls)}"
+            return "ሰላም"
 
     class StubModel:
         def __call__(self, **inputs):
@@ -62,12 +94,9 @@ def test_mms_transcribes_in_quiet_point_chunks(tmp_path, tone):
     mms.name, mms._torch = "mms-stub", torch
     mms._processor, mms._model = StubProcessor(), StubModel()
 
-    wav = to_wav_16k_mono(tone("long.ogg", seconds=50), tmp_path / "long.wav")
+    wav = to_wav_16k_mono(tone("clip.ogg", seconds=12), tmp_path / "clip.wav")
     result = mms.transcribe(wav)
 
-    assert len(calls) >= 2 and all(c <= MMSTranscriber.CHUNK_SECONDS * 1.25 for c in calls)
-    assert sum(calls) == pytest.approx(50, abs=0.1)
-    assert result.text == " ".join(f"chunk{i + 1}" for i in range(len(calls)))
-    assert result.segments[0].start == 0.0
-    assert result.segments[-1].end == pytest.approx(50, abs=0.1)
-    assert all(a.end == b.start for a, b in zip(result.segments, result.segments[1:], strict=False))
+    assert calls == [pytest.approx(12, abs=0.1)]
+    assert result.text == "ሰላም"
+    assert (result.segments[0].start, result.segments[0].end) == (0.0, pytest.approx(12, abs=0.1))

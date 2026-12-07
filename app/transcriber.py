@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Protocol
 
 from app.audio import SAMPLE_RATE, load_wav
-from app.chunking import plan_chunks
 
 
 @dataclass(frozen=True)
@@ -30,6 +29,9 @@ class TranscriptResult:
 
 
 class Transcriber(Protocol):
+    """Transcribes what it is given in one go. Long audio is split by the caller, in one
+    place for every model: app.chunking.transcribe_in_chunks."""
+
     name: str
 
     def transcribe(self, wav_path: Path) -> TranscriptResult:
@@ -76,11 +78,12 @@ class WhisperTranscriber:
 
 class MMSTranscriber:
     """Meta MMS (wav2vec2 + CTC) with the Amharic adapter. faster-whisper cannot run
-    this architecture, which is why the Transcriber interface exists."""
+    this architecture, which is why the Transcriber interface exists.
 
-    # CTC models take the whole input at once. On a 128 s file, one pass gave CER 41%;
-    # ~20 s chunks cut at quiet points gave 9.0% (blind 30 s cuts: 13.9%). See decisions.md.
-    CHUNK_SECONDS = 20
+    CTC models take the whole input at once: on a 128 s file one pass gave CER 41%, ~20 s
+    chunks cut at quiet points 9.0% (see decisions.md). So always call it through
+    app.chunking.transcribe_in_chunks, as the worker, the CLI and the evaluation do.
+    """
 
     def __init__(
         self, model_id: str = "facebook/mms-1b-all", lang: str = "amh", int8: bool = False
@@ -112,20 +115,13 @@ class MMSTranscriber:
 
     def transcribe(self, wav_path: Path) -> TranscriptResult:
         audio = load_wav(wav_path)
-        segs: list[Segment] = []
-        for start, end in plan_chunks(audio, target_s=self.CHUNK_SECONDS):
-            inputs = self._processor(
-                audio[start:end], sampling_rate=SAMPLE_RATE, return_tensors="pt"
-            )
-            with self._torch.inference_mode():
-                logits = self._model(**inputs).logits
-            ids = self._torch.argmax(logits, dim=-1)[0]
-            text = self._processor.decode(ids).strip()
-            if text:
-                segs.append(
-                    Segment(round(start / SAMPLE_RATE, 2), round(end / SAMPLE_RATE, 2), text)
-                )
-        return TranscriptResult(text=" ".join(s.text for s in segs), segments=segs, model=self.name)
+        inputs = self._processor(audio, sampling_rate=SAMPLE_RATE, return_tensors="pt")
+        with self._torch.inference_mode():
+            logits = self._model(**inputs).logits
+        ids = self._torch.argmax(logits, dim=-1)[0]
+        text = self._processor.decode(ids).strip()
+        segs = [Segment(0.0, round(len(audio) / SAMPLE_RATE, 2), text)] if text else []
+        return TranscriptResult(text=text, segments=segs, model=self.name)
 
 
 def get_transcriber(spec: str) -> Transcriber:

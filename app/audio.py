@@ -45,7 +45,12 @@ class AudioInfo:
 
 def _run(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
     # A list of args (never a shell string) means a file name can't inject commands.
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        # A file crafted to stall the decoder is bad audio: the API answers 400, not 500,
+        # and the worker fails the job at once instead of retrying it.
+        raise InvalidAudio(f"Decoding took over {timeout:.0f} s; the file looks damaged") from exc
 
 
 def probe(path: str | Path) -> AudioInfo:
@@ -132,6 +137,16 @@ def to_wav_16k_mono(src: str | Path, dst: str | Path) -> Path:
     if proc.returncode != 0:
         raise InvalidAudio("ffmpeg could not convert the file")
     return dst
+
+
+def write_wav(path: str | Path, samples: np.ndarray) -> Path:
+    """Write float samples in [-1, 1] as a 16 kHz mono 16-bit WAV (the inverse of load_wav)."""
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes((np.clip(samples, -1, 1) * 32767).astype(np.int16).tobytes())
+    return Path(path)
 
 
 def load_wav(path: str | Path) -> np.ndarray:

@@ -1,3 +1,4 @@
+import subprocess
 import wave
 
 import pytest
@@ -65,3 +66,16 @@ def test_convert_gives_16k_mono_wav(tone, tmp_path):
 def test_load_wav_rejects_wrong_rate(tone):
     with pytest.raises(InvalidAudio):
         load_wav(tone("raw.wav"))  # 44.1 kHz, not converted
+
+
+def test_a_decoder_that_hangs_is_invalid_audio(tone, monkeypatch):
+    # A file crafted to stall ffprobe/ffmpeg must not surface as a crash (500, or retries).
+    def hang(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    path = tone("a.ogg")
+    monkeypatch.setattr(subprocess, "run", hang)
+    with pytest.raises(InvalidAudio, match="damaged"):
+        probe(path)
+    with pytest.raises(InvalidAudio, match="damaged"):
+        to_wav_16k_mono(path, path.with_suffix(".wav"))

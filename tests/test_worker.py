@@ -6,6 +6,7 @@ from pathlib import Path
 from rq.job import Job as RqJob
 from sqlalchemy import select, update
 
+from app.job_lifecycle import can_retry
 from app.jobs import JobQueues
 from app.models import Job, JobStatus, UsageEvent
 from app.transcriber import FakeTranscriber, Segment, TranscriptResult
@@ -175,3 +176,9 @@ def test_missing_audio_file_stops(worker_ctx, sessions, make_job):
     process_job(worker_ctx, job.id)
     failed = load(sessions, job.id)
     assert (failed.status, failed.error) == (JobStatus.FAILED, "Audio file is missing")
+
+
+def test_retry_rule():
+    # attempts counts the first try; max_retries the extra ones (3 -> 4 tries in total).
+    assert [can_retry(n, max_retries=3) for n in (1, 2, 3, 4)] == [True, True, True, False]
+    assert can_retry(1, max_retries=0) is False

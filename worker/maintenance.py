@@ -19,11 +19,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import redis
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
+from app import job_lifecycle as lifecycle
 from app.config import Settings
-from app.jobs import JobQueues, remove_audio
+from app.jobs import JobQueues
 from app.models import Job, JobStatus, make_session_factory, utcnow
 
 log = logging.getLogger(__name__)
@@ -54,48 +55,28 @@ def run_once(
     return report
 
 
-def _reap_stuck(settings, sessions, queues, now, report: Report) -> None:
+def _reap_stuck(
+    settings: Settings, sessions: sessionmaker, queues: JobQueues, now: datetime, report: Report
+) -> None:
     cutoff = now - timedelta(seconds=settings.stuck_after_seconds)
     with sessions() as s:
         stuck = s.scalars(
             select(Job).where(Job.status == JobStatus.RUNNING, Job.heartbeat_at < cutoff)
         ).all()
-        for job in stuck:
-            audio_path = job.audio_path  # read now: the UPDATE below also clears it on `job`
-            out_of_retries = job.attempts - 1 >= settings.max_retries
-            values = (
-                {
-                    "status": JobStatus.FAILED,
-                    "error": f"Worker stopped responding; failed after {job.attempts} attempts",
-                    "audio_path": None,
-                    "finished_at": now,
-                }
-                if out_of_retries
-                else {"status": JobStatus.QUEUED, "error": "Worker stopped responding; retrying"}
-            )
-            # Same attempt and still stale: the worker did not come back in the meantime.
-            result = s.execute(
-                update(Job)
-                .where(
-                    Job.id == job.id,
-                    Job.attempts == job.attempts,
-                    Job.status == JobStatus.RUNNING,
-                    Job.heartbeat_at < cutoff,
-                )
-                .values(**values)
-            )
-            s.commit()
-            if result.rowcount != 1:
-                continue
-            if out_of_retries:
-                remove_audio(audio_path)
+    for job in stuck:
+        # stale_before: only if the worker did not come back in the meantime.
+        if not lifecycle.can_retry(job.attempts, settings.max_retries):
+            reason = f"Worker stopped responding; failed after {job.attempts} attempts"
+            if lifecycle.fail(sessions, job, reason, stale_before=cutoff, now=now):
                 report.failed_stuck += 1
-            else:
-                _send(queues, job, report)
-                report.requeued_stuck += 1
+        elif lifecycle.requeue(
+            sessions, job, "Worker stopped responding; retrying", stale_before=cutoff
+        ):
+            _send(queues, job, report)
+            report.requeued_stuck += 1
 
 
-def _resend_lost(sessions, queues, now, report: Report) -> None:
+def _resend_lost(sessions: sessionmaker, queues: JobQueues, now: datetime, report: Report) -> None:
     cutoff = now - timedelta(seconds=LOST_GRACE_S)
     with sessions() as s:
         queued = s.scalars(
@@ -121,25 +102,14 @@ def _send(queues: JobQueues, job: Job, report: Report) -> bool:
         return False
 
 
-def _expire_old(settings, sessions, now, report: Report) -> None:
+def _expire_old(settings: Settings, sessions: sessionmaker, now: datetime, report: Report) -> None:
     cutoff = now - timedelta(hours=settings.retention_hours)
-    with sessions() as s:
-        old = s.scalars(
-            select(Job).where(
-                Job.status.in_((JobStatus.DONE, JobStatus.FAILED)), Job.finished_at < cutoff
-            )
-        ).all()
-        for job in old:
-            remove_audio(job.audio_path)
-            job.status = JobStatus.EXPIRED
-            job.result_text = None
-            job.segments = []
-            job.audio_path = None
-        s.commit()
-        report.expired = len(old)
+    report.expired = lifecycle.expire_finished(sessions, finished_before=cutoff)
 
 
-def _remove_orphan_audio(settings, sessions, now, report: Report) -> None:
+def _remove_orphan_audio(
+    settings: Settings, sessions: sessionmaker, now: datetime, report: Report
+) -> None:
     """Delete audio files that no job points to, once they are older than the grace period."""
     audio_dir = settings.audio_dir
     if not audio_dir.is_dir():
@@ -159,6 +129,7 @@ def _remove_orphan_audio(settings, sessions, now, report: Report) -> None:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = Settings.from_env()
+    settings.check()
     sessions = make_session_factory(settings.database_url)
     queues = JobQueues(redis.Redis.from_url(settings.redis_url), settings.job_timeout_seconds)
     while True:

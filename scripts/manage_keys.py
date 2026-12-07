@@ -38,6 +38,7 @@ def main(argv: list[str] | None = None) -> int:
     revoke.add_argument("id", type=int)
     args = parser.parse_args(argv)
 
+    settings.check()
     sessions = make_session_factory(settings.database_url)
     with sessions() as session:
         if args.command == "create":

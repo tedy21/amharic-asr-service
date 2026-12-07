@@ -14,6 +14,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from app.audio import AudioError, to_wav_16k_mono, validate
+from app.chunking import transcribe_in_chunks
 from app.transcriber import get_transcriber
 
 
@@ -36,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         wav = to_wav_16k_mono(args.audio, Path(tmp) / "audio.wav")
         t1 = time.perf_counter()
-        result = transcriber.transcribe(wav)
+        result = transcribe_in_chunks(transcriber, wav)
         run_s = time.perf_counter() - t1
 
     out = asdict(result) | {

@@ -32,10 +32,29 @@ class BotSettings:
         for f in fields(cls):
             raw = os.environ.get(f.name.upper())
             if raw is not None:
-                values[f.name] = type(f.default)(raw)
+                values[f.name] = parse_env_value(type(f.default), f.name, raw)
         return cls(**values)
 
     def check(self) -> None:
         missing = [n for n in ("telegram_token", "api_key") if not getattr(self, n)]
         if missing:
             raise SystemExit(f"Set {', '.join(m.upper() for m in missing)} to run the bot.")
+
+
+# Same rules as app/config.py, kept separate on purpose: the bot must not import app/.
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
+
+
+def parse_env_value(kind: type, name: str, raw: str) -> object:
+    """Convert an environment string to the field's type; booleans parsed explicitly."""
+    if kind is bool:
+        if raw.strip().lower() in _TRUE:
+            return True
+        if raw.strip().lower() in _FALSE:
+            return False
+        raise SystemExit(f"{name.upper()} must be true or false, got {raw!r}")
+    try:
+        return kind(raw)
+    except ValueError:
+        raise SystemExit(f"{name.upper()} must be a {kind.__name__}, got {raw!r}") from None

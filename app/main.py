@@ -9,34 +9,24 @@ database and queues it; RQ workers (worker/) do the transcription.
 from __future__ import annotations
 
 import asyncio
-import logging
-import shutil
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Any
 
 import redis
-from fastapi import Depends, FastAPI, Header, Request, Response
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app.audio import MAX_SECONDS, validate
-from app.auth import RateLimiter, find_active_key
+from app.auth import RateLimiter
 from app.config import Settings
-from app.errors import ApiError, error_response, install_error_handlers, request_id
-from app.jobs import (
-    BATCH_QUEUE,
-    SYNC_QUEUE,
-    JobQueues,
-    audio_file_for,
-    delete_job,
-    get_job,
-    usage_for,
-)
+from app.dependencies import AuthKey, LimitedKey
+from app.errors import ApiError, install_error_handlers, request_id
+from app.jobs import BATCH_QUEUE, SYNC_QUEUE, JobQueues, delete_job, get_job, submit_job, usage_for
+from app.middleware import BodySizeLimitMiddleware, RequestIdMiddleware
 from app.models import ApiKey, Job, JobStatus, make_session_factory
 from app.schemas import (
     ErrorResponse,
@@ -48,10 +38,6 @@ from app.schemas import (
     Usage,
 )
 
-log = logging.getLogger(__name__)
-
-# Room for the multipart headers around the file, so a file of exactly the limit fits.
-MULTIPART_OVERHEAD = 64 * 1024
 POLL_INTERVAL_S = 0.25
 
 UPLOAD_BODY: dict[str, Any] = {
@@ -91,6 +77,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        settings.check()
         client = redis_client or redis.Redis.from_url(settings.redis_url)
         settings.audio_dir.mkdir(parents=True, exist_ok=True)
         app.state.settings = settings
@@ -191,39 +178,6 @@ def create_app(
     return app
 
 
-def authenticate(
-    request: Request, x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None
-) -> ApiKey:
-    """Check the X-API-Key header."""
-    if not x_api_key:
-        raise ApiError(401, "unauthorized", "Missing X-API-Key header")
-    with request.app.state.sessions() as session:
-        key = find_active_key(session, x_api_key)
-    if key is None:
-        raise ApiError(401, "unauthorized", "Invalid or revoked API key")
-    return key
-
-
-AuthKey = Annotated[ApiKey, Depends(authenticate)]
-
-
-def rate_limited(request: Request, key: AuthKey) -> ApiKey:
-    """Count the request against the key's limit. Only submissions count: polling a job's
-    status is a cheap read, and a client polling once a second would use up 60/min alone."""
-    retry_after = request.app.state.limiter.hit(key.id, key.rate_limit_per_min)
-    if retry_after is not None:
-        raise ApiError(
-            429,
-            "rate_limited",
-            f"Rate limit of {key.rate_limit_per_min} requests per minute exceeded",
-            headers={"Retry-After": str(retry_after)},
-        )
-    return key
-
-
-LimitedKey = Annotated[ApiKey, Depends(rate_limited)]
-
-
 def job_out(job: Job) -> JobOut:
     transcript = Transcript(text=" ".join(s["text"] for s in job.segments), segments=job.segments)
     return JobOut(
@@ -250,7 +204,10 @@ async def _submit_upload(request: Request, api_key: ApiKey, queue: str) -> Job:
         upload = form.get("file")
         if not isinstance(upload, UploadFile):
             raise ApiError(422, "validation_error", "Form field 'file' (the audio) is missing")
-        return await run_in_threadpool(_save_and_queue, request, api_key, upload, queue)
+        state = request.app.state
+        return await run_in_threadpool(
+            submit_job, state.sessions, state.queues, state.settings, api_key.id, upload.file, queue
+        )
     finally:
         await form.close()
 
@@ -262,109 +219,9 @@ async def _read_form(request: Request) -> FormData:
         raise ApiError(422, "validation_error", str(exc.detail)) from exc
 
 
-def _save_and_queue(request: Request, api_key: ApiKey, upload: UploadFile, queue: str) -> Job:
-    """Save the upload under our own name, validate it, record the job and queue it."""
-    settings: Settings = request.app.state.settings
-    job_id = uuid.uuid4()
-    path = audio_file_for(settings.audio_dir, job_id)
-    try:
-        with path.open("wb") as out:
-            shutil.copyfileobj(upload.file, out, length=1024 * 1024)
-        info = validate(path, max_bytes=settings.max_upload_bytes, max_seconds=MAX_SECONDS)
-        if queue == SYNC_QUEUE and info.duration_s > settings.sync_max_seconds:
-            raise ApiError(
-                413,
-                "file_too_large",
-                f"Audio is {info.duration_s:.0f} s; /v1/transcribe accepts up to "
-                f"{settings.sync_max_seconds:.0f} s. Use POST /v1/jobs for longer audio",
-            )
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
-
-    job = Job(
-        id=job_id,
-        api_key_id=api_key.id,
-        status=JobStatus.QUEUED,
-        queue=queue,
-        audio_path=str(path),
-        audio_seconds=info.duration_s,
-        segments=[],
-        attempts=0,
-    )
-    with request.app.state.sessions() as s:
-        s.add(job)
-        s.commit()
-    try:
-        request.app.state.queues.enqueue(job)
-    except redis.RedisError:
-        # The job is safe in the database; the maintenance task will send it later.
-        log.warning("Redis unavailable; job %s will be queued by maintenance", job.id)
-    return job
-
-
 def _load_job(request: Request, job_id: uuid.UUID) -> Job | None:
     with request.app.state.sessions() as s:
         return s.get(Job, job_id)
-
-
-class RequestIdMiddleware:
-    """Give every request an ID: in request.state, the X-Request-ID header and 500 messages."""
-
-    def __init__(self, app: ASGIApp) -> None:
-        self.app = app
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-        rid = uuid.uuid4().hex
-        scope.setdefault("state", {})["request_id"] = rid
-
-        async def send_with_id(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                message.setdefault("headers", [])
-                message["headers"] = [*message["headers"], (b"x-request-id", rid.encode())]
-            await send(message)
-
-        await self.app(scope, receive, send_with_id)
-
-
-class BodySizeLimitMiddleware:
-    """Reject uploads over the limit while they stream in, not after they are fully received.
-
-    A Content-Length over the limit is refused before reading anything. Otherwise (chunked
-    uploads, or a lying header) bytes are counted as they arrive and reading stops at the limit.
-    """
-
-    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
-        self.app = app
-        self.max_body = max_bytes + MULTIPART_OVERHEAD
-        self.message = f"File is over {max_bytes // (1024 * 1024)} MB"
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-
-        length = dict(scope["headers"]).get(b"content-length")
-        if length is not None and length.isdigit() and int(length) > self.max_body:
-            await error_response(413, "file_too_large", self.message)(scope, receive, send)
-            return
-
-        received = 0
-
-        async def limited_receive() -> Message:
-            nonlocal received
-            message = await receive()
-            if message["type"] == "http.request":
-                received += len(message.get("body", b""))
-                if received > self.max_body:
-                    # Handled by the ApiError handler like any other error.
-                    raise ApiError(413, "file_too_large", self.message)
-            return message
-
-        await self.app(scope, limited_receive, send)
 
 
 app = create_app()

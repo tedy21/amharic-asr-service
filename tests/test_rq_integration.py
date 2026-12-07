@@ -15,6 +15,7 @@ import redis
 from fastapi.testclient import TestClient
 from rq import SimpleWorker
 
+from app import job_lifecycle
 from app.auth import create_key
 from app.jobs import QUEUE_NAMES, SYNC_QUEUE
 from app.main import create_app
@@ -22,7 +23,6 @@ from app.models import Job, JobStatus, utcnow
 from app.transcriber import FakeTranscriber
 from worker import tasks
 from worker.maintenance import run_once
-from worker.tasks import _claim
 
 
 class FlakyTranscriber(FakeTranscriber):
@@ -131,7 +131,7 @@ def test_only_one_of_two_racing_workers_claims_a_job(worker_ctx, make_job):
 
     def claim():
         barrier.wait()
-        claims.append(_claim(worker_ctx, job.id))
+        claims.append(job_lifecycle.claim(worker_ctx.sessions, job.id))
 
     threads = [threading.Thread(target=claim) for _ in range(2)]
     for t in threads:
