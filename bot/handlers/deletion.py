@@ -44,8 +44,7 @@ KEYBOARD = InlineKeyboardMarkup(
 
 async def ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/deleteme: ask for confirmation, unless there is nothing to delete."""
-    # A user row exists only after consent, and jobs need a user row.
-    if await get_deps(context).store.has_consented(update.effective_user.id):
+    if await get_deps(context).store.has_data(update.effective_user.id):
         await update.effective_message.reply_text(texts.DELETE_CONFIRM, reply_markup=KEYBOARD)
     else:
         await update.effective_message.reply_text(texts.NOTHING_STORED)

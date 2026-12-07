@@ -160,7 +160,3 @@ def usage_for(session: Session, api_key_id: int) -> tuple[int, float]:
         ).where(UsageEvent.api_key_id == api_key_id)
     ).one()
     return int(count), float(seconds)
-
-
-def is_finished(job: Job) -> bool:
-    return job.status in (JobStatus.DONE, JobStatus.FAILED, JobStatus.EXPIRED)

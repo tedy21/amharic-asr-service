@@ -282,3 +282,21 @@ rejected as overengineering for this size; these targeted fixes were made instea
   worker imports the core from it. Splitting packages would be churn without a problem
   to solve; revisit if the worker ever ships separately.
 
+## 2026-12-07 · Architecture review fixes (P3)
+
+- **`JobStatus` is a `StrEnum`**, like the bot's `JobState`. It is stored as its value
+  ("queued"); psycopg dumps it through its `str` adapter, so PostgreSQL and SQLite agree.
+- **One source for transcript text: `transcript_of(job)` in `app/main.py`.** A finished
+  job's text is the stored `result_text`; a running job's partial text is joined from its
+  segments. `GET /v1/jobs/{id}` and `POST /v1/transcribe` both use it.
+- **Removed dead code:** `app.jobs.is_finished`.
+- **Bot `has_data`:** /deleteme asks "is anything stored?" directly instead of reusing
+  `has_consented`, which only happened to mean the same thing.
+- **Bot `API_URL` must be https** unless it is localhost or a dot-less internal name (a
+  docker-compose service): the API key and users' audio travel to it. Bare IPs are
+  refused too, since they say nothing about where the traffic goes.
+- **`bot_jobs` rows are not pruned (decided).** Pruning after the 24 h retention would
+  leave the API's (expired, text-free) job rows beyond the reach of /deleteme. Rows are
+  three short columns, at most 10 per user per hour, and /deleteme removes them; a
+  complete /deleteme matters more than the bytes.
+

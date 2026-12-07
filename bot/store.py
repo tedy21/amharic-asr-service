@@ -78,6 +78,11 @@ class BotStore:
         )
         return bool(row and row[0])
 
+    async def has_data(self, user_id: int) -> bool:
+        """Anything stored about this user (their row; jobs cannot exist without it)."""
+        row = await self._fetchone("SELECT 1 FROM bot_users WHERE telegram_user_id = ?", user_id)
+        return row is not None
+
     async def accept_terms(self, user_id: int, now: datetime | None = None) -> bool:
         """Record consent. Returns False if already accepted; the first time is kept."""
         stamp = _stamp(now)

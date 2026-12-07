@@ -115,7 +115,7 @@ left is kept and `/deleteme` can be sent again.
 | Setting | Default |
 | --- | --- |
 | `TELEGRAM_TOKEN` / `API_KEY` | required |
-| `API_URL` | `http://localhost:8000` |
+| `API_URL` | `http://localhost:8000`; must be https unless localhost or an internal name like `http://api:8000` |
 | `BOT_DB_PATH` | `data/bot.sqlite3` |
 | `USER_LIMIT_PER_HOUR` | `10` voice notes per Telegram user |
 | `MAX_AUDIO_SECONDS` | `300`, refused before downloading |

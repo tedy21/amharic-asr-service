@@ -121,6 +121,27 @@ def test_settings_parse_booleans_and_refuse_bad_numbers():
         parse_env_value(bool, "x", "maybe")
 
 
+@pytest.mark.parametrize(
+    ("url", "ok"),
+    [
+        ("https://asr.example.com", True),
+        ("http://localhost:8000", True),
+        ("http://127.0.0.1:8000", True),
+        ("http://api:8000", True),  # docker-compose service name
+        ("http://asr.example.com", False),  # key and audio in clear over the internet
+        ("http://10.0.0.5:8000", False),  # an IP could be anywhere: use https or a name
+        ("ftp://api", False),
+    ],
+)
+def test_api_url_must_be_https_unless_internal(url, ok):
+    settings = BotSettings(telegram_token="t", api_key="k", api_url=url)
+    if ok:
+        settings.check()
+    else:
+        with pytest.raises(SystemExit, match="API_URL must use https"):
+            settings.check()
+
+
 def test_settings_check_names_missing_values():
     with pytest.raises(SystemExit, match="TELEGRAM_TOKEN, API_KEY"):
         BotSettings().check()

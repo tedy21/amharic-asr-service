@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, fields
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,24 @@ class BotSettings:
         missing = [n for n in ("telegram_token", "api_key") if not getattr(self, n)]
         if missing:
             raise SystemExit(f"Set {', '.join(m.upper() for m in missing)} to run the bot.")
+        if not is_safe_api_url(self.api_url):
+            raise SystemExit(
+                "API_URL must use https unless it is a local or internal host, "
+                f"got {self.api_url!r}"
+            )
+
+
+def is_safe_api_url(url: str) -> bool:
+    """The API key and the users' audio travel to API_URL. Plain http is allowed only
+    where traffic never crosses the internet: localhost, or an internal host name
+    without dots (a docker-compose service such as "api")."""
+    parts = urlsplit(url)
+    if parts.scheme == "https":
+        return True
+    host = parts.hostname or ""
+    return parts.scheme == "http" and (
+        host in ("localhost", "::1") or host.startswith("127.") or (host != "" and "." not in host)
+    )
 
 
 # Same rules as app/config.py, kept separate on purpose: the bot must not import app/.

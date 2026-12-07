@@ -68,6 +68,14 @@ async def test_jobs_are_listed_oldest_first_per_user(bot_store):
     assert await bot_store.job_ids(USER) == ["a", "b"]
 
 
+async def test_has_data_follows_the_user_row(bot_store):
+    assert not await bot_store.has_data(USER)
+    await bot_store.accept_terms(USER)
+    assert await bot_store.has_data(USER)
+    await bot_store.delete_user(USER)
+    assert not await bot_store.has_data(USER)
+
+
 async def test_forget_job_removes_one_row(bot_store):
     await bot_store.accept_terms(USER)
     await bot_store.add_job(USER, "a")

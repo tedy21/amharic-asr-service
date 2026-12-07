@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +39,9 @@ class ApiKey(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(default=None)
 
 
-class JobStatus:
+class JobStatus(StrEnum):
+    """Stored as its string value; compares equal to plain strings."""
+
     QUEUED = "queued"
     RUNNING = "running"
     DONE = "done"

@@ -159,8 +159,7 @@ def create_app(
                 raise ApiError(404, "job_not_found", "The job was deleted while waiting")
             if job.status == JobStatus.DONE:
                 return TranscribeResponse(
-                    text=job.result_text or "",
-                    segments=job.segments,
+                    **transcript_of(job).model_dump(),
                     audio_seconds=round(job.audio_seconds, 2),
                     model=job.model,
                 )
@@ -178,8 +177,18 @@ def create_app(
     return app
 
 
+def transcript_of(job: Job) -> Transcript:
+    """The one way the API turns a job into text. A finished job's text is the stored
+    result_text; a running job's partial text is built from the segments so far."""
+    if job.status == JobStatus.DONE:
+        text = job.result_text or ""
+    else:
+        text = " ".join(seg["text"] for seg in job.segments)
+    return Transcript(text=text, segments=job.segments)
+
+
 def job_out(job: Job) -> JobOut:
-    transcript = Transcript(text=" ".join(s["text"] for s in job.segments), segments=job.segments)
+    transcript = transcript_of(job)
     return JobOut(
         job_id=str(job.id),
         status=job.status,
