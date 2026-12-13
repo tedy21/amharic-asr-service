@@ -1,7 +1,7 @@
 # Amharic ASR Service
 
 Amharic speech-to-text as a REST API, with a Telegram bot as its first client.
-Learning project, built in phases. **Status: Phase 4 (Telegram bot).**
+Learning project, built in phases. **Status: Phase 5 (package and deploy).**
 
 ## Setup
 
@@ -23,10 +23,31 @@ Models: `fake`, `whisper[:size|hf-id|path]`, `mms[:hf-id]`, `mms-int8[:hf-id]`.
 
 ## Run the service
 
-Four processes: the API, one or more workers, a maintenance loop, plus Redis and PostgreSQL.
+### Full Docker stack
+
+The worker image downloads MMS during its build and stores the Amharic int8 checkpoint
+without the original fp32 weights. Prepare the database and bot credentials, then start the
+stack:
 
 ```bash
-docker compose up -d                                  # Redis (port 6379) + PostgreSQL (port 5433)
+cp .env.example .env
+docker compose up -d postgres redis
+DATABASE_URL=postgresql+psycopg://asr:asr@localhost:5433/asr uv run alembic upgrade head
+DATABASE_URL=postgresql+psycopg://asr:asr@localhost:5433/asr \
+  uv run python scripts/manage_keys.py create --name telegram-bot
+# Put the printed key and your Telegram token in .env, then:
+docker compose up --build -d
+```
+
+The API container runs Alembic migrations on startup. The bot uses the generated API key.
+
+### Run processes from your host
+
+For local development, start only Redis and PostgreSQL in Compose; the API, worker and bot
+commands below run in your host Python environment.
+
+```bash
+docker compose up -d postgres redis
 export DATABASE_URL=postgresql+psycopg://asr:asr@localhost:5433/asr   # required, no default
 uv run alembic upgrade head                           # create or update the tables
 uv run python scripts/manage_keys.py create --name me # prints the key once

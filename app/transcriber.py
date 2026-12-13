@@ -89,17 +89,26 @@ class MMSTranscriber:
         self, model_id: str = "facebook/mms-1b-all", lang: str = "amh", int8: bool = False
     ) -> None:
         import torch  # lazy: only installed with the "mms" extra
-        from transformers import AutoProcessor, Wav2Vec2ForCTC
+        from transformers import AutoConfig, AutoProcessor, Wav2Vec2ForCTC
 
         self.name = f"mms{'-int8' if int8 else ''}:{model_id.split('/')[-1]}:{lang}"
         self._torch = torch
-        self._processor = AutoProcessor.from_pretrained(model_id, target_lang=lang)
-        self._model = Wav2Vec2ForCTC.from_pretrained(
-            model_id,
-            target_lang=lang,
-            ignore_mismatched_sizes=True,
-            low_cpu_mem_usage=True,  # load weights once instead of twice (~4 GB saved at peak)
+        checkpoint = Path(model_id)
+        prequantized = int8 and (checkpoint / "int8_state.pt").is_file()
+        self._processor = AutoProcessor.from_pretrained(
+            model_id, **({} if prequantized else {"target_lang": lang})
         )
+        if prequantized:
+            # The bundle contains config + quantized state only. Build the module structure
+            # from config so no fp32 checkpoint is downloaded or loaded into memory.
+            self._model = Wav2Vec2ForCTC(AutoConfig.from_pretrained(model_id))
+        else:
+            self._model = Wav2Vec2ForCTC.from_pretrained(
+                model_id,
+                target_lang=lang,
+                ignore_mismatched_sizes=True,
+                low_cpu_mem_usage=True,  # load weights once instead of twice (~4 GB saved at peak)
+            )
         self._model.eval()
         if int8:
             # Dynamic quantization: Linear-layer weights stored as 8-bit ints (4x smaller),
@@ -107,11 +116,12 @@ class MMSTranscriber:
             # layers, so this is where the CPU speed-up comes from.
             from torch.ao.quantization import quantize_dynamic
 
-            # inplace=True avoids a full second copy of the model while quantizing.
-            # Note: the fp32 safetensors file stays memory-mapped (~3.7 GB of RssFile).
-            # Those pages are clean and the kernel can drop them under pressure; the real
-            # cost is RssAnon (~1.4 GB). Saving a pre-quantized checkpoint removes both.
             quantize_dynamic(self._model, {torch.nn.Linear}, dtype=torch.qint8, inplace=True)
+            if prequantized:
+                state = torch.load(
+                    checkpoint / "int8_state.pt", map_location="cpu", weights_only=True
+                )
+                self._model.load_state_dict(state)
 
     def transcribe(self, wav_path: Path) -> TranscriptResult:
         audio = load_wav(wav_path)

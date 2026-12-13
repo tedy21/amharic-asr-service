@@ -23,7 +23,7 @@ dependencies = [
 [project.optional-dependencies]
 # Each model family is optional so you only download what you test.
 whisper = ["faster-whisper>=1.0"]
-mms = ["transformers>=4.40", "torch>=2.2"]
+mms = ["transformers>=4.40,<5", "torch>=2.2"]
 
 [dependency-groups]
 dev = [

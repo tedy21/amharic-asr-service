@@ -1,30 +1,106 @@
-# Development services. Phase 5 adds the api, worker and bot containers.
-#   docker compose up -d
 services:
+  api:
+    build:
+      context: .
+      target: runtime
+    command: ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://asr:asr@postgres:5432/asr}
+      REDIS_URL: redis://redis:6379/0
+      AUDIO_DIR: /data/audio
+    ports: ["127.0.0.1:8000:8000"]
+    volumes:
+      - audio-data:/data/audio
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  worker:
+    build:
+      context: .
+      target: worker
+    command: ["python", "-m", "worker.main"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://asr:asr@postgres:5432/asr}
+      REDIS_URL: redis://redis:6379/0
+      AUDIO_DIR: /data/audio
+      TRANSCRIBER: mms-int8:/opt/models/mms-1b-all-int8
+    volumes:
+      - audio-data:/data/audio
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  maintenance:
+    build:
+      context: .
+      target: runtime
+    command: ["python", "-m", "worker.maintenance"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://asr:asr@postgres:5432/asr}
+      REDIS_URL: redis://redis:6379/0
+      AUDIO_DIR: /data/audio
+    volumes:
+      - audio-data:/data/audio
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  bot:
+    build:
+      context: .
+      target: runtime
+    command: ["python", "-m", "bot.main"]
+    environment:
+      TELEGRAM_TOKEN: ${TELEGRAM_TOKEN:-}
+      API_KEY: ${API_KEY:-}
+      API_URL: http://api:8000
+      BOT_DB_PATH: /data/bot/bot.sqlite3
+    volumes:
+      - bot-data:/data/bot
+    depends_on:
+      api:
+        condition: service_healthy
+
   redis:
     image: redis:7-alpine
-    # Append-only file: queued messages survive a Redis restart.
     command: ["redis-server", "--appendonly", "yes"]
     ports: ["127.0.0.1:6379:6379"]
     volumes: [redis-data:/data]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
+      timeout: 3s
+      retries: 10
 
   postgres:
     image: postgres:16-alpine
     environment:
-      # Local development only; production credentials come from .env (Phase 5).
-      POSTGRES_USER: asr
-      POSTGRES_PASSWORD: asr
-      POSTGRES_DB: asr
-    # 5433 on the host: 5432 is often taken by a locally installed PostgreSQL.
+      POSTGRES_USER: ${POSTGRES_USER:-asr}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-asr}
+      POSTGRES_DB: ${POSTGRES_DB:-asr}
     ports: ["127.0.0.1:5433:5432"]
     volumes: [postgres-data:/var/lib/postgresql/data]
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "asr"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
+      timeout: 3s
+      retries: 10
 
 volumes:
+  audio-data:
+  bot-data:
   redis-data:
   postgres-data:
