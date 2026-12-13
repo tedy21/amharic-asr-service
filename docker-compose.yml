@@ -74,6 +74,24 @@ services:
       api:
         condition: service_healthy
 
+  caddy:
+    profiles: ["production"]
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes"]
@@ -102,5 +120,7 @@ services:
 volumes:
   audio-data:
   bot-data:
+  caddy-data:
+  caddy-config:
   redis-data:
   postgres-data:

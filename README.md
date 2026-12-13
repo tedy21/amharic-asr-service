@@ -41,6 +41,29 @@ docker compose up --build -d
 
 The API container runs Alembic migrations on startup. The bot uses the generated API key.
 
+For a VPS, point your domain's DNS to the server, allow inbound TCP ports 80 and 443,
+set `DOMAIN` in `.env`, then enable Caddy:
+
+```bash
+docker compose --profile production up --build -d
+```
+
+Caddy obtains and renews the TLS certificate and proxies HTTPS traffic to the API.
+
+Run a backup once to check the destination, then schedule it in the VPS user's crontab.
+It saves PostgreSQL, the bot's SQLite database and queued audio, and prunes backups older
+than 30 days by default:
+
+```bash
+BACKUP_DIR=/var/backups/amharic-asr ./scripts/backup.sh
+```
+
+Example nightly cron entry (adjust the project path):
+
+```cron
+0 2 * * * cd /opt/amharic-asr-service && BACKUP_DIR=/var/backups/amharic-asr ./scripts/backup.sh >> /var/log/amharic-asr-backup.log 2>&1
+```
+
 ### Run processes from your host
 
 For local development, start only Redis and PostgreSQL in Compose; the API, worker and bot
